@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -20,11 +21,16 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+type RoleCredential struct {
+	Label  string `json:"label"`
+	Secret string `json:"secret"`
+}
+
 type Config struct {
-	Port        string
-	AdminSecret string
-	ModSecret   string
-	SlowModeSec int
+	Port         string
+	AdminSecrets []RoleCredential
+	ModSecrets   []RoleCredential
+	SlowModeSec  int
 }
 
 type Client struct {
@@ -65,6 +71,7 @@ type IncomingEvent struct {
 type Hub struct {
 	mu          sync.RWMutex
 	db          *sql.DB
+	baseDir     string
 	cfg         Config
 	clients     map[*Client]bool
 	mutedUntil  map[string]int64 // lowercase username -> unix ms
@@ -79,21 +86,21 @@ func main() {
 	}
 	baseDir := filepath.Dir(exePath)
 
-	cfg := loadConfig(baseDir)
 	dbPath := filepath.Join(baseDir, "haimana_chat.db")
-
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		log.Fatal("Eroare la deschiderea bazei de date SQLite:", err)
 	}
 	defer db.Close()
 
+	cfg := loadConfig(baseDir)
 	if err := initDB(db, cfg.SlowModeSec); err != nil {
 		log.Fatal("Eroare la inițializarea tabelelor SQLite:", err)
 	}
 
 	hub := &Hub{
 		db:          db,
+		baseDir:     baseDir,
 		cfg:         cfg,
 		clients:     make(map[*Client]bool),
 		mutedUntil:  make(map[string]int64),
@@ -105,13 +112,18 @@ func main() {
 		},
 	}
 
+	hub.loadRolesFromDBOrConfig()
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", hub.handleChatPage)
 	mux.HandleFunc("/embed", hub.handleChatPage)
 	mux.HandleFunc("/api/health", hub.handleHealth)
+	mux.HandleFunc("/api/bg", hub.handleGetBg)
+	mux.HandleFunc("/api/bg/upload", hub.handleUploadBg)
+	mux.HandleFunc("/api/bg/remove", hub.handleRemoveBg)
 	mux.HandleFunc("/ws", hub.handleWS)
 
-	addr := ":" + cfg.Port
+	addr := ":" + hub.cfg.Port
 	log.Printf("Haimana Radio Chat (.exe independent) pornit pe http://localhost%s", addr)
 	log.Printf("Baza de date locala: %s", dbPath)
 
@@ -126,21 +138,53 @@ func main() {
 	}
 }
 
+func parseRoleCreds(raw string, defaultPrefix string) []RoleCredential {
+	var out []RoleCredential
+	seen := make(map[string]bool)
+	idx := 1
+	for _, item := range strings.Split(raw, ",") {
+		s := strings.TrimSpace(item)
+		if s == "" {
+			continue
+		}
+		label := fmt.Sprintf("%s #%d", defaultPrefix, idx)
+		secret := s
+		if colonIdx := strings.Index(s, ":"); colonIdx > 0 {
+			maybeLabel := strings.TrimSpace(s[:colonIdx])
+			maybeSecret := strings.TrimSpace(s[colonIdx+1:])
+			if maybeLabel != "" && maybeSecret != "" {
+				label = maybeLabel
+				secret = maybeSecret
+			}
+		}
+		if secret == "" || seen[secret] {
+			continue
+		}
+		seen[secret] = true
+		out = append(out, RoleCredential{Label: label, Secret: secret})
+		idx++
+	}
+	return out
+}
+
 func loadConfig(baseDir string) Config {
 	cfg := Config{
-		Port:        "3080",
-		AdminSecret: "HaimanaAdmin2026",
-		ModSecret:   "HaimanaMod2026",
-		SlowModeSec: 2,
+		Port:         "3080",
+		AdminSecrets: []RoleCredential{{Label: "Admin Principal", Secret: "HaimanaAdmin2026"}},
+		ModSecrets:   []RoleCredential{{Label: "Moderator #1", Secret: "HaimanaMod2026"}},
+		SlowModeSec:  2,
 	}
 
 	cfgFile := filepath.Join(baseDir, "config.txt")
 	raw, err := os.ReadFile(cfgFile)
 	if err != nil {
-		defaultContent := "PORT=3080\nADMIN_SECRET=HaimanaAdmin2026\nMOD_SECRET=HaimanaMod2026\nSLOW_MODE_SEC=2\n"
+		defaultContent := "PORT=3080\nADMIN_SECRETS=HaimanaAdmin2026\nMOD_SECRETS=HaimanaMod2026\nSLOW_MODE_SEC=2\n"
 		_ = os.WriteFile(cfgFile, []byte(defaultContent), 0600)
 		return cfg
 	}
+
+	var parsedAdmins []RoleCredential
+	var parsedMods []RoleCredential
 
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
@@ -158,20 +202,24 @@ func loadConfig(baseDir string) Config {
 			if v != "" {
 				cfg.Port = v
 			}
-		case "ADMIN_SECRET":
-			if v != "" {
-				cfg.AdminSecret = v
-			}
-		case "MOD_SECRET":
-			if v != "" {
-				cfg.ModSecret = v
-			}
+		case "ADMIN_SECRETS", "ADMIN_SECRET":
+			parsedAdmins = append(parsedAdmins, parseRoleCreds(v, "Admin")...)
+		case "MOD_SECRETS", "MOD_SECRET":
+			parsedMods = append(parsedMods, parseRoleCreds(v, "Moderator")...)
 		case "SLOW_MODE_SEC":
 			if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 120 {
 				cfg.SlowModeSec = n
 			}
 		}
 	}
+
+	if len(parsedAdmins) > 0 {
+		cfg.AdminSecrets = parsedAdmins
+	}
+	if len(parsedMods) > 0 {
+		cfg.ModSecrets = parsedMods
+	}
+
 	return cfg
 }
 
@@ -200,6 +248,13 @@ func initDB(db *sql.DB, defaultSlow int) error {
 			key TEXT PRIMARY KEY,
 			value TEXT NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS staff_keys (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			role TEXT NOT NULL,
+			label TEXT NOT NULL,
+			secret TEXT NOT NULL UNIQUE,
+			created_at INTEGER NOT NULL
+		);
 	`)
 	if err != nil {
 		return err
@@ -209,7 +264,239 @@ func initDB(db *sql.DB, defaultSlow int) error {
 		INSERT INTO settings (key, value) VALUES ('slow_mode', ?)
 		ON CONFLICT(key) DO NOTHING
 	`, strconv.Itoa(defaultSlow))
+	if err != nil {
+		return err
+	}
+
+	_, err = db.Exec(`
+		INSERT INTO settings (key, value) VALUES ('bg_enabled', '1')
+		ON CONFLICT(key) DO NOTHING
+	`)
 	return err
+}
+
+func (h *Hub) loadRolesFromDBOrConfig() {
+	var cnt int
+	_ = h.db.QueryRow(`SELECT COUNT(*) FROM staff_keys`).Scan(&cnt)
+	if cnt == 0 {
+		now := time.Now().UnixMilli()
+		for _, a := range h.cfg.AdminSecrets {
+			_, _ = h.db.Exec(`INSERT OR IGNORE INTO staff_keys (role, label, secret, created_at) VALUES ('admin', ?, ?, ?)`, a.Label, a.Secret, now)
+		}
+		for _, m := range h.cfg.ModSecrets {
+			_, _ = h.db.Exec(`INSERT OR IGNORE INTO staff_keys (role, label, secret, created_at) VALUES ('moderator', ?, ?, ?)`, m.Label, m.Secret, now)
+		}
+	}
+	h.reloadRolesFromDB()
+}
+
+func (h *Hub) reloadRolesFromDB() {
+	rows, err := h.db.Query(`SELECT role, label, secret FROM staff_keys ORDER BY id ASC`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	var admins []RoleCredential
+	var mods []RoleCredential
+	for rows.Next() {
+		var role, label, secret string
+		if err := rows.Scan(&role, &label, &secret); err == nil {
+			cred := RoleCredential{Label: label, Secret: secret}
+			if role == "admin" {
+				admins = append(admins, cred)
+			} else if role == "moderator" {
+				mods = append(mods, cred)
+			}
+		}
+	}
+
+	h.mu.Lock()
+	if len(admins) > 0 {
+		h.cfg.AdminSecrets = admins
+	}
+	h.cfg.ModSecrets = mods
+	h.mu.Unlock()
+}
+
+func (h *Hub) syncConfigFile() {
+	h.mu.RLock()
+	port := h.cfg.Port
+	slow := h.cfg.SlowModeSec
+	var admList []string
+	for _, a := range h.cfg.AdminSecrets {
+		admList = append(admList, a.Secret)
+	}
+	var modList []string
+	for _, m := range h.cfg.ModSecrets {
+		modList = append(modList, m.Secret)
+	}
+	h.mu.RUnlock()
+
+	content := fmt.Sprintf("PORT=%s\nADMIN_SECRETS=%s\nMOD_SECRETS=%s\nSLOW_MODE_SEC=%d\n",
+		port, strings.Join(admList, ","), strings.Join(modList, ","), slow)
+	_ = os.WriteFile(filepath.Join(h.baseDir, "config.txt"), []byte(content), 0600)
+}
+
+func (h *Hub) getStaffListSanitized() map[string][]map[string]string {
+	rows, err := h.db.Query(`SELECT id, role, label, secret FROM staff_keys ORDER BY role ASC, id ASC`)
+	if err != nil {
+		return map[string][]map[string]string{"admins": {}, "moderators": {}}
+	}
+	defer rows.Close()
+
+	admins := []map[string]string{}
+	mods := []map[string]string{}
+	for rows.Next() {
+		var id int64
+		var role, label, secret string
+		if err := rows.Scan(&id, &role, &label, &secret); err == nil {
+			item := map[string]string{
+				"id":     strconv.FormatInt(id, 10),
+				"role":   role,
+				"label":  label,
+				"secret": secret,
+			}
+			if role == "admin" {
+				admins = append(admins, item)
+			} else if role == "moderator" {
+				mods = append(mods, item)
+			}
+		}
+	}
+	return map[string][]map[string]string{
+		"admins":     admins,
+		"moderators": mods,
+	}
+}
+
+func (h *Hub) findCustomBgFile() string {
+	candidates := []string{
+		"bg_custom.jpg", "bg_custom.jpeg", "bg_custom.png", "bg_custom.webp",
+		"background.jpg", "background.jpeg", "background.png", "background.webp",
+		"1 new haimana.jpg", "1 new haimana_2.jpg",
+	}
+	for _, name := range candidates {
+		p := filepath.Join(h.baseDir, name)
+		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 0 {
+			return p
+		}
+	}
+	return ""
+}
+
+func (h *Hub) isBgEnabled() bool {
+	var val string
+	err := h.db.QueryRow(`SELECT value FROM settings WHERE key = 'bg_enabled'`).Scan(&val)
+	if err != nil {
+		return true
+	}
+	return val != "0"
+}
+
+func (h *Hub) setBgEnabled(enabled bool) {
+	v := "0"
+	if enabled {
+		v = "1"
+	}
+	_, _ = h.db.Exec(`INSERT INTO settings (key, value) VALUES ('bg_enabled', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, v)
+}
+
+func (h *Hub) handleGetBg(w http.ResponseWriter, r *http.Request) {
+	if !h.isBgEnabled() {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	bgPath := h.findCustomBgFile()
+	if bgPath == "" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(bgPath))
+	switch ext {
+	case ".png":
+		w.Header().Set("Content-Type", "image/png")
+	case ".webp":
+		w.Header().Set("Content-Type", "image/webp")
+	default:
+		w.Header().Set("Content-Type", "image/jpeg")
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeFile(w, r, bgPath)
+}
+
+func (h *Hub) handleUploadBg(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	secret := strings.TrimSpace(r.Header.Get("X-Admin-Secret"))
+	if h.resolveRole(secret) != "admin" {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Doar Adminul poate schimba poza de fundal."})
+		return
+	}
+	if err := r.ParseMultipartForm(12 << 20); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Fișier prea mare sau invalid."})
+		return
+	}
+	file, header, err := r.FormFile("image")
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Lipsă imagine."})
+		return
+	}
+	defer file.Close()
+
+	ext := strings.ToLower(filepath.Ext(header.Filename))
+	if ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp" {
+		ext = ".jpg"
+	}
+
+	// Curăță vechile fișiere bg_custom.*
+	for _, oldExt := range []string{".jpg", ".jpeg", ".png", ".webp"} {
+		_ = os.Remove(filepath.Join(h.baseDir, "bg_custom"+oldExt))
+	}
+
+	outPath := filepath.Join(h.baseDir, "bg_custom"+ext)
+	out, err := os.Create(outPath)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Nu pot salva imaginea local."})
+		return
+	}
+	defer out.Close()
+
+	if _, err := io.Copy(out, io.LimitReader(file, 12<<20)); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	h.setBgEnabled(true)
+	h.broadcast("bg_update", map[string]any{"hasCustomBg": true, "ts": time.Now().UnixMilli()})
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "hasCustomBg": true})
+}
+
+func (h *Hub) handleRemoveBg(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	secret := strings.TrimSpace(r.Header.Get("X-Admin-Secret"))
+	if h.resolveRole(secret) != "admin" {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Doar Adminul poate elimina poza de fundal."})
+		return
+	}
+	for _, name := range []string{"bg_custom.jpg", "bg_custom.jpeg", "bg_custom.png", "bg_custom.webp", "background.jpg", "background.png", "1 new haimana.jpg", "1 new haimana_2.jpg"} {
+		_ = os.Remove(filepath.Join(h.baseDir, name))
+	}
+	h.setBgEnabled(false)
+	h.broadcast("bg_update", map[string]any{"hasCustomBg": false, "ts": time.Now().UnixMilli()})
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "hasCustomBg": false})
 }
 
 func withEmbedHeaders(next http.Handler) http.Handler {
@@ -246,15 +533,33 @@ func (h *Hub) setSlowMode(sec int) {
 	`, strconv.Itoa(sec))
 }
 
+func matchesAnyRole(input string, list []RoleCredential) bool {
+	inBytes := []byte(input)
+	for _, item := range list {
+		if item.Secret == "" {
+			continue
+		}
+		if subtle.ConstantTimeCompare(inBytes, []byte(item.Secret)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Hub) resolveRole(secret string) string {
 	s := strings.TrimSpace(secret)
 	if s == "" {
 		return "user"
 	}
-	if subtle.ConstantTimeCompare([]byte(s), []byte(h.cfg.AdminSecret)) == 1 {
+	h.mu.RLock()
+	admins := h.cfg.AdminSecrets
+	mods := h.cfg.ModSecrets
+	h.mu.RUnlock()
+
+	if matchesAnyRole(s, admins) {
 		return "admin"
 	}
-	if subtle.ConstantTimeCompare([]byte(s), []byte(h.cfg.ModSecret)) == 1 {
+	if matchesAnyRole(s, mods) {
 		return "moderator"
 	}
 	return "user"
@@ -341,7 +646,6 @@ func (h *Hub) recentMessages(limit int) []ChatMessage {
 			list = append(list, m)
 		}
 	}
-	// Inversăm pentru ordine cronologică
 	for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
 		list[i], list[j] = list[j], list[i]
 	}
@@ -356,12 +660,14 @@ func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {
 	online := len(h.clients)
 	h.mu.RUnlock()
 
+	hasBg := h.isBgEnabled() && h.findCustomBgFile() != ""
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status":           "ok",
-		"service":          "Haimana Radio Chat",
-		"online":           online,
+		"status":            "ok",
+		"service":           "Haimana Radio Chat",
+		"online":            online,
 		"slow_mode_seconds": h.getSlowMode(),
+		"hasCustomBg":       hasBg,
 	})
 }
 
@@ -521,14 +827,93 @@ func (h *Hub) readPump(c *Client) {
 			c.username = name
 			c.role = h.resolveRole(p.StaffSecret)
 
-			c.sendEvent("history", map[string]any{
+			payload := map[string]any{
 				"messages":        h.recentMessages(80),
 				"me":              UserInfo{ID: c.id, Username: c.username, Role: c.role},
 				"slowModeSeconds": h.getSlowMode(),
-			})
+				"hasCustomBg":     h.isBgEnabled() && h.findCustomBgFile() != "",
+			}
+			if c.role == "admin" {
+				payload["staffKeys"] = h.getStaffListSanitized()
+			}
+			c.sendEvent("history", payload)
 			h.broadcastUsers()
 			h.broadcast("system_notice", map[string]string{
 				"text": c.username + " a intrat în chatul Haimana Radio.",
+			})
+
+		case "add_staff_key":
+			if c.role != "admin" {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminul poate adăuga moderatori sau admini."})
+				continue
+			}
+			var p struct {
+				Role   string `json:"role"` // "moderator" or "admin"
+				Label  string `json:"label"`
+				Secret string `json:"secret"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			role := strings.ToLower(strings.TrimSpace(p.Role))
+			secret := strings.TrimSpace(p.Secret)
+			label := cleanUsername(p.Label)
+			if role != "moderator" && role != "admin" {
+				c.sendEvent("chat_error", map[string]string{"message": "Rol invalid."})
+				continue
+			}
+			if len([]rune(secret)) < 4 {
+				c.sendEvent("chat_error", map[string]string{"message": "Parola/cheia trebuie să aibă cel puțin 4 caractere."})
+				continue
+			}
+			if label == "" {
+				if role == "admin" {
+					label = "Admin"
+				} else {
+					label = "Moderator"
+				}
+			}
+			_, err := h.db.Exec(`
+				INSERT INTO staff_keys (role, label, secret, created_at)
+				VALUES (?, ?, ?, ?)
+				ON CONFLICT(secret) DO UPDATE SET role = excluded.role, label = excluded.label
+			`, role, label, secret, time.Now().UnixMilli())
+			if err != nil {
+				c.sendEvent("chat_error", map[string]string{"message": "Nu am putut salva cheia."})
+				continue
+			}
+			h.reloadRolesFromDB()
+			h.syncConfigFile()
+			c.sendEvent("staff_keys_update", h.getStaffListSanitized())
+			c.sendEvent("system_notice", map[string]string{
+				"text": fmt.Sprintf("Cheia pentru %s (%s) a fost salvată.", label, role),
+			})
+
+		case "remove_staff_key":
+			if c.role != "admin" {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminul poate elimina moderatori sau admini."})
+				continue
+			}
+			var p struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			idNum, err := strconv.ParseInt(strings.TrimSpace(p.ID), 10, 64)
+			if err != nil || idNum <= 0 {
+				continue
+			}
+			var totalAdmins int
+			_ = h.db.QueryRow(`SELECT COUNT(*) FROM staff_keys WHERE role = 'admin'`).Scan(&totalAdmins)
+			var targetRole string
+			_ = h.db.QueryRow(`SELECT role FROM staff_keys WHERE id = ?`, idNum).Scan(&targetRole)
+			if targetRole == "admin" && totalAdmins <= 1 {
+				c.sendEvent("chat_error", map[string]string{"message": "Trebuie să rămână cel puțin un Admin activ."})
+				continue
+			}
+			_, _ = h.db.Exec(`DELETE FROM staff_keys WHERE id = ?`, idNum)
+			h.reloadRolesFromDB()
+			h.syncConfigFile()
+			c.sendEvent("staff_keys_update", h.getStaffListSanitized())
+			c.sendEvent("system_notice", map[string]string{
+				"text": "Cheia selectată a fost eliminată.",
 			})
 
 		case "message":
@@ -550,7 +935,6 @@ func (h *Hub) readPump(c *Client) {
 				continue
 			}
 
-			// Verificare mute
 			nowMs := time.Now().UnixMilli()
 			h.mu.RLock()
 			muteExp := h.mutedUntil[strings.ToLower(c.username)]
@@ -563,7 +947,6 @@ func (h *Hub) readPump(c *Client) {
 				continue
 			}
 
-			// Verificare slow mode pentru ascultători
 			slow := int64(h.getSlowMode())
 			if c.role == "user" && slow > 0 {
 				h.mu.RLock()
@@ -620,7 +1003,7 @@ func (h *Hub) readPump(c *Client) {
 				continue
 			}
 			var p struct {
-				Action   string `json:"action"` // mute, kick, ban, unban, slowmode, clear
+				Action   string `json:"action"`
 				Username string `json:"username"`
 				Minutes  int    `json:"minutes"`
 				Reason   string `json:"reason"`
@@ -800,56 +1183,96 @@ var chatHTMLTemplate = template.Must(template.New("chat").Parse(`<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Haimana Radio Chat</title>
 <style>
-:root{--bg:#0f1115;--p:#171a21;--p2:#1f2430;--t:#f3f5f8;--m:#9aa3b2;--a:#ff5500;--b:#2a303d;--d:#e03131;--w:#f08c00;--ok:#2f9e44}
-*{box-sizing:border-box}html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--t);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+:root{
+  --bg:#0b0e14;
+  --p:rgba(20,24,33,0.88);
+  --p2:rgba(33,39,53,0.92);
+  --t:#f5f7fb;
+  --m:#a5b0c2;
+  --a:#ff5500;
+  --b:rgba(255,255,255,0.12);
+  --d:#e03131;
+  --w:#f08c00;
+  --ok:#2f9e44
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--t);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;position:relative;overflow:hidden}
+.bg-layer{
+  position:fixed;inset:0;z-index:0;pointer-events:none;
+  background-position:center center;background-size:cover;background-repeat:no-repeat;
+  background-image:
+    radial-gradient(circle at 50% 35%, rgba(255,85,0,0.22), rgba(11,14,20,0.86) 65%),
+    repeating-linear-gradient(90deg, rgba(255,255,255,0.025) 0 1px, transparent 1px 28px),
+    repeating-linear-gradient(0deg, rgba(255,255,255,0.025) 0 1px, transparent 1px 28px);
+}
+.bg-overlay{
+  position:fixed;inset:0;z-index:1;pointer-events:none;
+  background:linear-gradient(180deg, rgba(9,12,18,0.68) 0%, rgba(9,12,18,0.82) 100%);
+}
 .hidden{display:none!important}
-.wrap{height:100%;display:flex;flex-direction:column}
-.login{margin:auto;width:100%;max-width:390px;background:var(--p);border:1px solid var(--b);border-radius:14px;padding:22px}
-.login h1{margin:8px 0 4px;font-size:1.3rem}.login p{margin:0 0 16px;color:var(--m);font-size:.88rem}
-.live{background:var(--a);color:#fff;font-size:.7rem;font-weight:700;padding:3px 8px;border-radius:999px}
-label{display:flex;flex-direction:column;gap:6px;font-size:.85rem;margin-bottom:12px}
-input{background:var(--p2);border:1px solid var(--b);color:var(--t);padding:9px 11px;border-radius:8px;font-size:.92rem}
-details{margin-bottom:14px;font-size:.83rem;color:var(--m)}details input{width:100%;margin-top:8px}
-button{cursor:pointer;border:none;border-radius:8px;font-weight:600;padding:9px 13px;font-size:.88rem}
+.wrap{position:relative;z-index:2;height:100%;display:flex;flex-direction:column}
+.login{margin:auto;width:100%;max-width:400px;background:var(--p);backdrop-filter:blur(8px);border:1px solid var(--b);border-radius:16px;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,0.65)}
+.login-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.login h1{margin:10px 0 4px;font-size:1.35rem}.login p{margin:0 0 16px;color:var(--m);font-size:.88rem}
+.live{background:var(--a);color:#fff;font-size:.7rem;font-weight:700;padding:3px 9px;border-radius:999px}
+.admin-quick-btn{background:rgba(255,85,0,0.16);color:#ffb38a;border:1px solid rgba(255,85,0,0.45);padding:5px 10px;border-radius:8px;font-size:.76rem;font-weight:700;cursor:pointer}
+.admin-quick-btn:hover{background:rgba(255,85,0,0.28);color:#fff}
+label{display:flex;flex-direction:column;gap:5px;font-size:.84rem;margin-bottom:11px}
+input,select{background:var(--p2);border:1px solid var(--b);color:var(--t);padding:8px 10px;border-radius:8px;font-size:.9rem;width:100%}
+details{margin-bottom:14px;font-size:.83rem;color:var(--m)}details input{margin-top:8px}
+button{cursor:pointer;border:none;border-radius:8px;font-weight:600;padding:8px 12px;font-size:.86rem}
 .btn-p{background:var(--a);color:#fff;width:100%}.btn-g{background:var(--p2);color:var(--t);border:1px solid var(--b);padding:6px 10px;font-size:.78rem}
+.btn-ok{background:var(--ok);color:#fff;padding:6px 10px;font-size:.78rem}
 .btn-w{background:var(--w);color:#111;flex:1}.btn-d{background:var(--d);color:#fff;flex:1}
-.err{color:#ff6b6b;font-size:.84rem;min-height:18px;margin-top:8px}
-.top{height:52px;background:var(--p);border-bottom:1px solid var(--b);padding:0 12px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.btn-xs{padding:4px 8px;font-size:.74rem}
+.err{color:#ff7b7b;font-size:.84rem;min-height:18px;margin-top:8px}
+.top{height:52px;background:var(--p);backdrop-filter:blur(8px);border-bottom:1px solid var(--b);padding:0 12px;display:flex;align-items:center;justify-content:space-between;gap:8px}
 .top-l,.top-r{display:flex;align-items:center;gap:8px}
 .dot{width:9px;height:9px;border-radius:50%;background:var(--ok)}
 .badge{font-size:.7rem;padding:2px 8px;border-radius:999px;font-weight:700}
 .r-user{background:#2b3140;color:#d0d7e2}.r-moderator{background:#1c7ed6;color:#fff}.r-admin{background:var(--a);color:#fff}
 .body{flex:1;min-height:0;display:flex}
 .main{flex:1;min-width:0;display:flex;flex-direction:column}
-.alert{background:#3b1d1f;color:#ffa8a8;padding:8px 12px;font-size:.84rem;border-bottom:1px solid #6b2c2f}
+.alert{background:rgba(59,29,31,0.92);color:#ffa8a8;padding:8px 12px;font-size:.84rem;border-bottom:1px solid #6b2c2f}
 .msgs{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:9px}
-.msg{background:var(--p);border:1px solid var(--b);border-radius:10px;padding:8px 11px}
+.msg{background:var(--p);backdrop-filter:blur(6px);border:1px solid var(--b);border-radius:10px;padding:8px 11px}
 .m-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;font-size:.78rem}
 .m-auth{font-weight:700;margin-right:6px}.m-time{color:var(--m);font-size:.72rem}
 .m-txt{word-break:break-word;font-size:.92rem}.m-del{font-style:italic;color:var(--m);font-size:.83rem}
 .del-btn{background:transparent;color:var(--m);padding:2px 6px;font-size:.72rem}.del-btn:hover{color:#ff6b6b}
-.sys{text-align:center;color:var(--m);font-size:.78rem;padding:3px}
-.form{display:flex;gap:8px;padding:10px 12px;background:var(--p);border-top:1px solid var(--b)}.form input{flex:1}.form .btn-p{width:auto}
-.side{width:235px;background:var(--p);border-left:1px solid var(--b);padding:12px;overflow-y:auto}
-.side h3{margin:0 0 10px;font-size:.92rem}
+.sys{text-align:center;color:#d6deeb;background:rgba(15,19,28,0.65);border-radius:8px;font-size:.78rem;padding:4px 8px;align-self:center}
+.form{display:flex;gap:8px;padding:10px 12px;background:var(--p);backdrop-filter:blur(8px);border-top:1px solid var(--b)}.form input{flex:1}.form .btn-p{width:auto}
+.side{width:280px;max-width:85vw;background:var(--p);backdrop-filter:blur(10px);border-left:1px solid var(--b);padding:12px;overflow-y:auto}
+.side h3{margin:0 0 10px;font-size:.94rem}
+.side h4{margin:12px 0 6px;font-size:.82rem;color:#ffd0b5;border-top:1px solid var(--b);padding-top:10px}
 .ulist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
 .ulist li{display:flex;justify-content:space-between;align-items:center;background:var(--p2);padding:6px 8px;border-radius:7px;font-size:.84rem;cursor:pointer}
-.row{display:flex;gap:8px;margin-bottom:10px}.hint{font-size:.74rem;color:var(--m);line-height:1.35}
+.key-item{display:flex;justify-content:space-between;align-items:center;gap:6px;background:var(--p2);border:1px solid var(--b);padding:6px 8px;border-radius:7px;font-size:.78rem;margin-bottom:6px}
+.key-meta{display:flex;flex-direction:column;min-width:0}
+.key-sub{font-size:.7rem;color:var(--m);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row{display:flex;gap:6px;margin-bottom:8px;align-items:center}
+.hint{font-size:.74rem;color:var(--m);line-height:1.35;margin:6px 0 0}
 </style>
 </head>
 <body>
+<div id="bgLayer" class="bg-layer"></div>
+<div class="bg-overlay"></div>
+
 <div class="wrap">
   <section id="loginBox" class="login">
-    <span class="live">LIVE</span>
+    <div class="login-top">
+      <span class="live">HAIMANA RADIO • LIVE</span>
+      <button id="adminLoginOpenBtn" class="admin-quick-btn" type="button">🔑 Login Admin</button>
+    </div>
     <h1>Haimana Radio Chat</h1>
     <p>Chat independent și local pentru ascultători și echipă</p>
     <form id="loginForm">
       <label>Numele tău
-        <input id="uInput" type="text" maxlength="24" placeholder="Ex: Ascultator" required />
+        <input id="uInput" type="text" maxlength="24" placeholder="Ex: Ascultator sau DJ GOP Ovidiu" required />
       </label>
-      <details>
+      <details id="staffDetails">
         <summary>Cheie Admin / Moderator (opțional)</summary>
-        <input id="sInput" type="password" placeholder="Cheie secretă" />
+        <input id="sInput" type="password" placeholder="Introdu cheia secretă..." />
       </details>
       <button class="btn-p" type="submit">Intră în chat</button>
       <div id="lErr" class="err"></div>
@@ -878,10 +1301,12 @@ button{cursor:pointer;border:none;border-radius:8px;font-weight:600;padding:9px 
           <button class="btn-p" type="submit">Trimite</button>
         </form>
       </div>
+
       <aside id="usersSide" class="side">
         <h3>Utilizatori online</h3>
         <ul id="uList" class="ulist"></ul>
       </aside>
+
       <aside id="staffSide" class="side hidden">
         <h3>Moderare & Admin</h3>
         <label>Țintă (nume)
@@ -891,6 +1316,7 @@ button{cursor:pointer;border:none;border-radius:8px;font-weight:600;padding:9px 
           <button id="muteBtn" class="btn-w" type="button">Mute 10m</button>
           <button id="kickBtn" class="btn-w" type="button">Kick</button>
         </div>
+
         <div id="admBox" class="hidden">
           <div class="row">
             <button id="banBtn" class="btn-d" type="button">Ban</button>
@@ -898,28 +1324,55 @@ button{cursor:pointer;border:none;border-radius:8px;font-weight:600;padding:9px 
           </div>
           <label>Slow mode (sec)
             <div class="row">
-              <input id="slowInput" type="number" min="0" max="120" value="2" style="width:75px" />
+              <input id="slowInput" type="number" min="0" max="120" value="2" style="width:76px" />
               <button id="slowBtn" class="btn-g" type="button">Setează</button>
             </div>
           </label>
           <button id="clearBtn" class="btn-d" style="width:100%" type="button">Curăță chatul</button>
+
+          <h4>🖼️ Fundal Chat</h4>
+          <div class="row">
+            <input id="bgFileInput" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" />
+            <button id="bgAddBtn" class="btn-ok btn-xs" style="flex:1" type="button">➕ Adaugă Poză</button>
+            <button id="bgRemoveBtn" class="btn-d btn-xs" style="flex:1" type="button">🗑️ Elimină</button>
+          </div>
+
+          <h4>👥 Moderatori & Admini</h4>
+          <div class="row">
+            <select id="newStaffRole" style="width:105px;padding:6px;font-size:.78rem">
+              <option value="moderator">Moderator</option>
+              <option value="admin">Admin</option>
+            </select>
+            <input id="newStaffLabel" type="text" maxlength="24" placeholder="Nume/etichetă" style="padding:6px;font-size:.78rem" />
+          </div>
+          <div class="row">
+            <input id="newStaffSecret" type="text" maxlength="64" placeholder="Parolă / cheie nouă" style="padding:6px;font-size:.78rem" />
+            <button id="addStaffBtn" class="btn-ok btn-xs" type="button">Adaugă</button>
+          </div>
+          <div id="staffKeysList"></div>
         </div>
+
         <p class="hint">Comenzi: /mute nume 10, /kick nume, /ban nume, /unban nume, /slowmode 3, /clear</p>
       </aside>
     </div>
   </section>
 </div>
+
 <script>
 const params = new URLSearchParams(location.search);
 const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
 const ws = new WebSocket(proto + '//' + location.host + '/ws');
 let me = null;
+let lastSecretUsed = '';
 
+const bgLayer = document.getElementById('bgLayer');
 const loginBox = document.getElementById('loginBox');
 const chatBox = document.getElementById('chatBox');
 const loginForm = document.getElementById('loginForm');
 const uInput = document.getElementById('uInput');
 const sInput = document.getElementById('sInput');
+const staffDetails = document.getElementById('staffDetails');
+const adminLoginOpenBtn = document.getElementById('adminLoginOpenBtn');
 const lErr = document.getElementById('lErr');
 const myBadge = document.getElementById('myBadge');
 const onCnt = document.getElementById('onCnt');
@@ -934,12 +1387,67 @@ const bStaff = document.getElementById('bStaff');
 const admBox = document.getElementById('admBox');
 const tInput = document.getElementById('tInput');
 const alertBox = document.getElementById('alertBox');
+const staffKeysList = document.getElementById('staffKeysList');
+const bgFileInput = document.getElementById('bgFileInput');
+
+function applyBackground(enabled){
+  if(enabled){
+    bgLayer.style.backgroundImage = "url('/api/bg?t=" + Date.now() + "'), radial-gradient(circle at 50% 35%, rgba(255,85,0,0.22), rgba(11,14,20,0.88) 65%)";
+  } else {
+    bgLayer.style.backgroundImage = "radial-gradient(circle at 50% 35%, rgba(255,85,0,0.16), rgba(11,14,20,0.92) 65%), repeating-linear-gradient(90deg, rgba(255,255,255,0.02) 0 1px, transparent 1px 28px), repeating-linear-gradient(0deg, rgba(255,255,255,0.02) 0 1px, transparent 1px 28px)";
+  }
+}
+
+fetch('/api/health').then(r => r.json()).then(d => applyBackground(!!d.hasCustomBg)).catch(() => applyBackground(true));
+
+adminLoginOpenBtn.onclick = () => {
+  staffDetails.open = true;
+  if(!uInput.value.trim()) uInput.value = 'Admin';
+  sInput.focus();
+};
 
 function rLabel(r){return r==='admin'?'Admin':r==='moderator'?'Moderator':'Ascultător';}
 function canMod(){return me && (me.role==='admin' || me.role==='moderator');}
 function fTime(ts){return new Date(ts).toLocaleTimeString('ro-RO',{hour:'2-digit',minute:'2-digit'});}
 function showAlert(t){alertBox.textContent=t;alertBox.classList.remove('hidden');clearTimeout(showAlert._t);showAlert._t=setTimeout(()=>alertBox.classList.add('hidden'),4500);}
 function addEl(el){msgs.appendChild(el);msgs.scrollTop=msgs.scrollHeight;}
+
+function renderStaffKeys(data){
+  if(!data || !staffKeysList) return;
+  staffKeysList.innerHTML = '';
+  const all = [
+    ...(data.admins || []).map(x => ({...x, role:'admin'})),
+    ...(data.moderators || []).map(x => ({...x, role:'moderator'}))
+  ];
+  if(all.length === 0){
+    const empty = document.createElement('div');
+    empty.className = 'hint';
+    empty.textContent = 'Nicio cheie salvată.';
+    staffKeysList.appendChild(empty);
+    return;
+  }
+  all.forEach(item => {
+    const row = document.createElement('div');
+    row.className = 'key-item';
+    const meta = document.createElement('div');
+    meta.className = 'key-meta';
+    const topL = document.createElement('strong');
+    topL.textContent = (item.role === 'admin' ? '🛡️ ' : '🎧 ') + item.label + ' (' + rLabel(item.role) + ')';
+    const subL = document.createElement('span');
+    subL.className = 'key-sub';
+    subL.textContent = 'Cheie: ' + item.secret;
+    meta.append(topL, subL);
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'btn-d btn-xs';
+    del.textContent = 'Elimină';
+    del.onclick = () => send('remove_staff_key', {id: item.id});
+
+    row.append(meta, del);
+    staffKeysList.appendChild(row);
+  });
+}
 
 function renderMsg(m){
   const d = document.createElement('div');
@@ -991,6 +1499,7 @@ ws.onopen = () => {
   if(params.get('username')){
     uInput.value = params.get('username');
     if(params.get('staffSecret')) sInput.value = params.get('staffSecret');
+    lastSecretUsed = sInput.value.trim();
     send('join', {username: uInput.value, staffSecret: sInput.value});
   }
 };
@@ -998,6 +1507,7 @@ ws.onopen = () => {
 loginForm.onsubmit = (e) => {
   e.preventDefault();
   lErr.textContent = '';
+  lastSecretUsed = sInput.value.trim();
   send('join', {username: uInput.value, staffSecret: sInput.value});
 };
 
@@ -1018,6 +1528,59 @@ document.getElementById('unbanBtn').onclick = () => send('mod_action', {action:'
 document.getElementById('slowBtn').onclick = () => send('mod_action', {action:'slowmode', seconds:Number(document.getElementById('slowInput').value)});
 document.getElementById('clearBtn').onclick = () => { if(confirm('Ștergi tot istoricul din chat?')) send('mod_action', {action:'clear'}); };
 
+document.getElementById('addStaffBtn').onclick = () => {
+  const role = document.getElementById('newStaffRole').value;
+  const label = document.getElementById('newStaffLabel').value.trim();
+  const secret = document.getElementById('newStaffSecret').value.trim();
+  if(!secret){ showAlert('Scrie o parolă/cheie nouă.'); return; }
+  send('add_staff_key', {role, label, secret});
+  document.getElementById('newStaffLabel').value = '';
+  document.getElementById('newStaffSecret').value = '';
+};
+
+document.getElementById('bgAddBtn').onclick = () => bgFileInput.click();
+bgFileInput.onchange = async () => {
+  const f = bgFileInput.files && bgFileInput.files[0];
+  if(!f) return;
+  const fd = new FormData();
+  fd.append('image', f);
+  try{
+    const resp = await fetch('/api/bg/upload', {
+      method: 'POST',
+      headers: {'X-Admin-Secret': lastSecretUsed},
+      body: fd
+    });
+    const res = await resp.json();
+    if(res && res.ok){
+      applyBackground(true);
+      showAlert('Poza de fundal a fost adăugată.');
+    } else {
+      showAlert((res && res.error) || 'Nu am putut adăuga poza.');
+    }
+  } catch(_){
+    showAlert('Eroare la încărcarea pozei.');
+  }
+  bgFileInput.value = '';
+};
+
+document.getElementById('bgRemoveBtn').onclick = async () => {
+  try{
+    const resp = await fetch('/api/bg/remove', {
+      method: 'POST',
+      headers: {'X-Admin-Secret': lastSecretUsed}
+    });
+    const res = await resp.json();
+    if(res && res.ok){
+      applyBackground(false);
+      showAlert('Poza de fundal a fost eliminată.');
+    } else {
+      showAlert((res && res.error) || 'Nu am putut elimina poza.');
+    }
+  } catch(_){
+    showAlert('Eroare la eliminarea pozei.');
+  }
+};
+
 ws.onmessage = (ev) => {
   const pkt = JSON.parse(ev.data);
   if(pkt.type === 'auth_error'){ lErr.textContent = pkt.data.message; showAlert(pkt.data.message); }
@@ -1029,10 +1592,20 @@ ws.onmessage = (ev) => {
     myBadge.textContent = rLabel(me.role);
     myBadge.className = 'badge r-' + me.role;
     document.getElementById('slowInput').value = pkt.data.slowModeSeconds;
+    if(typeof pkt.data.hasCustomBg === 'boolean') applyBackground(pkt.data.hasCustomBg);
     if(canMod()) bStaff.classList.remove('hidden');
-    if(me.role === 'admin') admBox.classList.remove('hidden');
+    if(me.role === 'admin'){
+      admBox.classList.remove('hidden');
+      renderStaffKeys(pkt.data.staffKeys);
+    }
     msgs.innerHTML = '';
     (pkt.data.messages || []).forEach(m => addEl(renderMsg(m)));
+  }
+  if(pkt.type === 'staff_keys_update'){
+    renderStaffKeys(pkt.data);
+  }
+  if(pkt.type === 'bg_update'){
+    applyBackground(!!pkt.data.hasCustomBg);
   }
   if(pkt.type === 'message') addEl(renderMsg(pkt.data));
   if(pkt.type === 'message_deleted'){
