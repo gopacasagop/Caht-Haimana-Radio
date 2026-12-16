@@ -1,0 +1,38 @@
+name: Build Haimana Chat EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout cod
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Inițializare și descărcare dependențe
+        run: |
+          go mod init haimana-radio-chat
+          go get github.com/gorilla/websocket@v1.5.3
+          go get modernc.org/sqlite@v1.34.4
+          go mod tidy
+
+      - name: Compilare executabil Windows (.exe)
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: 0
+        run: go build -o haimana-chat.exe main.go
+
+      - name: Publicare executabil (.exe) ca Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: haimana-chat-windows-exe
+          path: haimana-chat.exe
