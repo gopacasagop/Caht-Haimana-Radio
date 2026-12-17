@@ -180,17 +180,44 @@ type LeaderboardEntry struct {
 	Display  string `json:"display"`
 }
 
+type StaffAuditRecord struct {
+	ID            int64  `json:"id"`
+	ActorUsername string `json:"actor_username"`
+	ActorRole     string `json:"actor_role"`
+	Action        string `json:"action"`
+	Target        string `json:"target"`
+	Details       string `json:"details"`
+	CreatedAt     int64  `json:"created_at"`
+	CanDelete     bool   `json:"can_delete"`
+}
+
+type MutedUserEntry struct {
+	Username   string `json:"username"`
+	ExpiresAt  int64  `json:"expires_at"`
+	RemSeconds int64  `json:"rem_seconds"`
+}
+
+type HistoryWeekSummary struct {
+	WeekKey   string             `json:"week_key"`
+	WeekRange string             `json:"week_range"`
+	AgeDays   int                `json:"age_days"`
+	Entries   []LeaderboardEntry `json:"entries"`
+}
+
 type LeaderboardPayload struct {
-	CurrentWeekRange string             `json:"current_week_range"`
-	PrevWeekRange    string             `json:"prev_week_range"`
-	IsStaff          bool               `json:"is_staff"`
-	CurrentTime      []LeaderboardEntry `json:"current_time"`
-	CurrentMessages  []LeaderboardEntry `json:"current_messages"`
-	CurrentRequests  []LeaderboardEntry `json:"current_requests"`
-	PrevTop3Time     []LeaderboardEntry `json:"prev_top3_time"`
-	PrevTop3Messages []LeaderboardEntry `json:"prev_top3_messages"`
-	PrevTop3Requests []LeaderboardEntry `json:"prev_top3_requests"`
-	PrevTop3Overall  []LeaderboardEntry `json:"prev_top3_overall"`
+	CurrentWeekKey   string               `json:"current_week_key"`
+	PrevWeekKey      string               `json:"prev_week_key"`
+	CurrentWeekRange string               `json:"current_week_range"`
+	PrevWeekRange    string               `json:"prev_week_range"`
+	IsStaff          bool                 `json:"is_staff"`
+	CurrentTime      []LeaderboardEntry   `json:"current_time"`
+	CurrentMessages  []LeaderboardEntry   `json:"current_messages"`
+	CurrentRequests  []LeaderboardEntry   `json:"current_requests"`
+	PrevTop3Time     []LeaderboardEntry   `json:"prev_top3_time"`
+	PrevTop3Messages []LeaderboardEntry   `json:"prev_top3_messages"`
+	PrevTop3Requests []LeaderboardEntry   `json:"prev_top3_requests"`
+	PrevTop3Overall  []LeaderboardEntry   `json:"prev_top3_overall"`
+	HistoryWeeks     []HistoryWeekSummary `json:"history_weeks"`
 }
 
 type OutgoingEvent struct {
@@ -257,7 +284,7 @@ func main() {
 		mutedUntil:   make(map[string]int64),
 		badWordAlert: make(map[string]int64),
 		songHistory:  make([]string, 0, 100),
-		autoTrackSec: 10,
+		autoTrackSec: 1,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 1024,
@@ -273,10 +300,14 @@ func main() {
 	go hub.retentionWorker()
 	go hub.autoTrackWorker()
 	go hub.weeklyStatsWorker()
+	go hub.muteExpiryWorker()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", hub.handleChatPage)
 	mux.HandleFunc("/embed", hub.handleChatPage)
+	mux.HandleFunc("/staff-audit", hub.handleAuditPage)
+	mux.HandleFunc("/api/audit/data", hub.handleAuditData)
+	mux.HandleFunc("/api/audit/delete", hub.handleAuditDelete)
 	mux.HandleFunc("/api/health", hub.handleHealth)
 	mux.HandleFunc("/api/bg", hub.handleGetBg)
 	mux.HandleFunc("/api/bg/upload", hub.handleUploadBg)
@@ -515,6 +546,15 @@ func initDB(db *sql.DB, defaultSlow int) error {
 			secret TEXT NOT NULL UNIQUE,
 			created_at INTEGER NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS staff_audit_logs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			actor_username TEXT NOT NULL,
+			actor_role TEXT NOT NULL,
+			action TEXT NOT NULL,
+			target TEXT DEFAULT '',
+			details TEXT DEFAULT '',
+			created_at INTEGER NOT NULL
+		);
 	`)
 	if err != nil {
 		return err
@@ -544,9 +584,12 @@ func initDB(db *sql.DB, defaultSlow int) error {
 	_ = db.QueryRow(`SELECT COUNT(*) FROM symbols`).Scan(&symCnt)
 	if symCnt == 0 {
 		defaultEmojis := []string{
-			"🎵", "🎶", "🎧", "📻", "🎤", "🎙️", "🎛️", "🎚️", "🔊", "🔉",
-			"🔈", "🎸", "🥁", "🎹", "🎷", "🎺", "🎻", "💿", "📀", "📼",
-			"🔥", "❤️", "👏", "🍻", "🎉", "⭐", "🚀", "💥",
+			"💃", "🕺", "👯‍♀️", "👯‍♂️", "🤸‍♀️", "🤸‍♂️",
+			"🥂", "🍷", "🍺", "🍻", "🍾", "🥤",
+			"🍌", "🍎", "🍏", "🍊",
+			"☀️", "🌙", "☁️", "🌤️", "🌈",
+			"😄", "😁", "😊", "😂", "😢", "😭", "🤔", "😍", "🥳", "😎",
+			"🎵", "🎶", "🎧", "📻", "🎤", "🔥", "❤️", "👏", "🎉", "⭐",
 		}
 		for _, e := range defaultEmojis {
 			_, _ = db.Exec(`INSERT OR IGNORE INTO symbols (kind, value, label) VALUES ('emoji', ?, ?)`, e, e)
@@ -577,7 +620,7 @@ func initDB(db *sql.DB, defaultSlow int) error {
 		return err
 	}
 
-	_, _ = db.Exec(`INSERT INTO settings (key, value) VALUES ('auto_track_sec', '10') ON CONFLICT(key) DO NOTHING`)
+	_, _ = db.Exec(`INSERT INTO settings (key, value) VALUES ('auto_track_sec', '1') ON CONFLICT(key) DO NOTHING`)
 	return nil
 }
 
@@ -694,7 +737,7 @@ func (h *Hub) loadStateFromDB() {
 	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'auto_track_sec'`).Scan(&autoSecStr)
 	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'auto_track_file'`).Scan(&autoFP)
 
-	autoSec := 10
+	autoSec := 1
 	if n, err := strconv.Atoi(autoSecStr); err == nil && n >= 1 && n <= 30 {
 		autoSec = n
 	}
@@ -728,7 +771,7 @@ func (h *Hub) autoTrackWorker() {
 		h.mu.RLock()
 		sec := h.autoTrackSec
 		fp := h.autoTrackFP
-		lastSig := h.lastTrackSig
+		lastTrack := h.nowPlaying
 		h.mu.RUnlock()
 
 		if sec < 1 {
@@ -739,10 +782,20 @@ func (h *Hub) autoTrackWorker() {
 		}
 		time.Sleep(time.Duration(sec) * time.Second)
 
-		if strings.TrimSpace(fp) == "" {
+		p := strings.TrimSpace(fp)
+		if p == "" {
+			// Caută automat fișiere .txt standard în folderul aplicației dacă nu s-a introdus o cale
+			for _, cand := range []string{"now_playing.txt", "nowplaying.txt", "melodie.txt", "current_song.txt", "track.txt", "tracks_imported.txt"} {
+				cp := filepath.Join(h.baseDir, cand)
+				if st, e := os.Stat(cp); e == nil && !st.IsDir() {
+					p = cp
+					break
+				}
+			}
+		}
+		if p == "" {
 			continue
 		}
-		p := fp
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(h.baseDir, p)
 		}
@@ -750,27 +803,22 @@ func (h *Hub) autoTrackWorker() {
 		if err != nil || info.IsDir() {
 			continue
 		}
-		sig := fmt.Sprintf("%d_%d", info.ModTime().UnixNano(), info.Size())
-		if sig == lastSig {
-			continue
-		}
 		data, err := os.ReadFile(p)
 		if err != nil {
 			continue
 		}
-		var tracks []string
-		for _, ln := range strings.Split(string(data), "\n") {
+		// Elimină eventualul UTF-8 BOM
+		rawText := strings.TrimPrefix(string(data), "\xef\xbb\xbf")
+		var currentSong string
+		for _, ln := range strings.Split(rawText, "\n") {
 			t := strings.TrimSpace(strings.TrimSuffix(ln, "\r"))
 			if t != "" {
-				tracks = append(tracks, t)
+				currentSong = t
+				break
 			}
 		}
-		h.mu.Lock()
-		h.lastTrackSig = sig
-		h.mu.Unlock()
-
-		if len(tracks) > 0 {
-			h.addSongsToHistory(tracks, true)
+		if currentSong != "" && currentSong != lastTrack {
+			h.addSongsToHistory([]string{currentSong}, true)
 		}
 	}
 }
@@ -965,6 +1013,77 @@ func topRankBadgeLabel(rank int) string {
 	}
 }
 
+func weekAgeDays(weekKey string) int {
+	t, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(weekKey), time.Local)
+	if err != nil {
+		return 0
+	}
+	days := int(time.Since(t).Hours() / 24)
+	if days < 0 {
+		return 0
+	}
+	return days
+}
+
+func canRoleDeleteTopWeek(role, weekKey string) (bool, string) {
+	age := weekAgeDays(weekKey)
+	if role == "admin" {
+		if age < 14 {
+			return false, fmt.Sprintf("Adminii pot șterge din top doar intrări mai vechi de 2 săptămâni (14 zile). Săptămâna %s are doar %d zile.", weekKey, age)
+		}
+		return true, ""
+	}
+	if role == "moderator" {
+		if age < 30 {
+			return false, fmt.Sprintf("Moderatorii nu au acces la ștergerea din top în prima lună (30 zile). Săptămâna %s are doar %d zile.", weekKey, age)
+		}
+		return true, ""
+	}
+	return false, "Nu ai permisiune de ștergere din top."
+}
+
+func (h *Hub) queryHistoryWeeks(curKey, prevKey string) []HistoryWeekSummary {
+	rows, err := h.db.Query(`SELECT DISTINCT week_key FROM weekly_stats ORDER BY week_key DESC LIMIT 16`)
+	if err != nil {
+		return []HistoryWeekSummary{}
+	}
+	defer rows.Close()
+
+	var keys []string
+	for rows.Next() {
+		var wk string
+		if err := rows.Scan(&wk); err == nil && wk != "" {
+			keys = append(keys, wk)
+		}
+	}
+
+	var out []HistoryWeekSummary
+	for _, wk := range keys {
+		if wk == curKey || wk == prevKey {
+			continue
+		}
+		t, err := time.ParseInLocation("2006-01-02", wk, time.Local)
+		wRange := wk
+		if err == nil {
+			_, wRange, _, _ = weekBounds(t)
+		}
+		entries := h.queryWeekOverallTop3(wk)
+		if len(entries) == 0 {
+			continue
+		}
+		out = append(out, HistoryWeekSummary{
+			WeekKey:   wk,
+			WeekRange: wRange,
+			AgeDays:   weekAgeDays(wk),
+			Entries:   entries,
+		})
+	}
+	if out == nil {
+		return []HistoryWeekSummary{}
+	}
+	return out
+}
+
 func (h *Hub) buildLeaderboard(isStaff bool) LeaderboardPayload {
 	curKey, curRange, prevKey, prevRange := currentAndPrevWeek()
 	lim := 5
@@ -972,6 +1091,8 @@ func (h *Hub) buildLeaderboard(isStaff bool) LeaderboardPayload {
 		lim = 200
 	}
 	return LeaderboardPayload{
+		CurrentWeekKey:   curKey,
+		PrevWeekKey:      prevKey,
 		CurrentWeekRange: curRange,
 		PrevWeekRange:    prevRange,
 		IsStaff:          isStaff,
@@ -982,6 +1103,7 @@ func (h *Hub) buildLeaderboard(isStaff bool) LeaderboardPayload {
 		PrevTop3Messages: h.queryWeekRanking(prevKey, "messages_count", 3),
 		PrevTop3Requests: h.queryWeekRanking(prevKey, "requests_count", 3),
 		PrevTop3Overall:  h.queryWeekOverallTop3(prevKey),
+		HistoryWeeks:     h.queryHistoryWeeks(curKey, prevKey),
 	}
 }
 
@@ -1002,12 +1124,19 @@ func (h *Hub) runRetentionCleanup() {
 	now := time.Now()
 	startOfTodayMs := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).UnixMilli()
 	thirtyDaysAgoMs := now.Add(-30 * 24 * time.Hour).UnixMilli()
+	threeMonthsAgoMs := now.AddDate(0, -3, 0).UnixMilli()
+	cutoffWeekKey := now.AddDate(0, -3, 0).Format("2006-01-02")
 
 	// Conversațiile fără cuvinte interzise se șterg la încheierea zilei
 	_, _ = h.db.Exec(`DELETE FROM messages WHERE has_bad_word = 0 AND created_at < ?`, startOfTodayMs)
 	// Conversațiile cu cuvinte interzise se păstrează 30 de zile
 	_, _ = h.db.Exec(`DELETE FROM messages WHERE has_bad_word = 1 AND created_at < ?`, thirtyDaysAgoMs)
 	_, _ = h.db.Exec(`DELETE FROM bad_word_hits WHERE created_at < ?`, thirtyDaysAgoMs)
+	// Topurile / statisticile săptămânale mai vechi de 3 luni se șterg automat
+	_, _ = h.db.Exec(`DELETE FROM weekly_stats WHERE week_key < ? OR updated_at < ?`, cutoffWeekKey, threeMonthsAgoMs)
+	// Jurnalul acțiunilor Staff (Moderatori & Admini) mai vechi de 6 luni se șterge automat
+	sixMonthsAgoMs := now.AddDate(0, -6, 0).UnixMilli()
+	_, _ = h.db.Exec(`DELETE FROM staff_audit_logs WHERE created_at < ?`, sixMonthsAgoMs)
 	// Curățare ban-uri expirate (istoricul de transferuri NU se șterge automat)
 	_, _ = h.db.Exec(`DELETE FROM bans WHERE expires_at > 0 AND expires_at <= ?`, now.UnixMilli())
 }
@@ -1442,8 +1571,19 @@ func (h *Hub) addSongsToHistory(songs []string, setFirstAsNowPlaying bool) {
 		return
 	}
 
+	var lastHist string
+	_ = h.db.QueryRow(`SELECT title FROM song_history ORDER BY id DESC LIMIT 1`).Scan(&lastHist)
+	var uniqueNew []string
 	for _, t := range cleaned {
-		_, _ = h.db.Exec(`INSERT INTO song_history (title, created_at) VALUES (?, ?)`, t, now)
+		if t != lastHist {
+			_, _ = h.db.Exec(`INSERT INTO song_history (title, created_at) VALUES (?, ?)`, t, now)
+			uniqueNew = append(uniqueNew, t)
+			lastHist = t
+		}
+	}
+	cleaned = uniqueNew
+	if len(cleaned) == 0 {
+		return
 	}
 	_, _ = h.db.Exec(`
 		DELETE FROM song_history WHERE id NOT IN (
@@ -2090,6 +2230,186 @@ func (h *Hub) recentRoomMessages(roomID int64, beforeID int64, limit int) []Chat
 	return list
 }
 
+
+func (h *Hub) recordStaffAction(actor, role, action, target, details string) {
+	if role != "admin" && role != "moderator" {
+		return
+	}
+	_, _ = h.db.Exec(`
+		INSERT INTO staff_audit_logs (actor_username, actor_role, action, target, details, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, cleanUsername(actor), role, action, target, details, time.Now().UnixMilli())
+}
+
+func (h *Hub) getStaffAuditLogs(limit int) []StaffAuditRecord {
+	sixMonthsAgoMs := time.Now().AddDate(0, -6, 0).UnixMilli()
+	rows, err := h.db.Query(`
+		SELECT id, actor_username, actor_role, action, COALESCE(target,''), COALESCE(details,''), created_at
+		FROM staff_audit_logs ORDER BY id DESC LIMIT ?
+	`, limit)
+	if err != nil {
+		return []StaffAuditRecord{}
+	}
+	defer rows.Close()
+
+	var list []StaffAuditRecord
+	for rows.Next() {
+		var rec StaffAuditRecord
+		if err := rows.Scan(&rec.ID, &rec.ActorUsername, &rec.ActorRole, &rec.Action, &rec.Target, &rec.Details, &rec.CreatedAt); err == nil {
+			rec.CanDelete = rec.CreatedAt <= sixMonthsAgoMs
+			list = append(list, rec)
+		}
+	}
+	if list == nil {
+		return []StaffAuditRecord{}
+	}
+	return list
+}
+
+func (h *Hub) getActiveMutes() []MutedUserEntry {
+	nowMs := time.Now().UnixMilli()
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var list []MutedUserEntry
+	for uname, exp := range h.mutedUntil {
+		if exp > nowMs {
+			rem := (exp - nowMs) / 1000
+			if rem < 1 {
+				rem = 1
+			}
+			list = append(list, MutedUserEntry{
+				Username:   uname,
+				ExpiresAt:  exp,
+				RemSeconds: rem,
+			})
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].ExpiresAt < list[j].ExpiresAt })
+	if list == nil {
+		return []MutedUserEntry{}
+	}
+	return list
+}
+
+func (h *Hub) muteExpiryWorker() {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		nowMs := time.Now().UnixMilli()
+		var expired []string
+		h.mu.Lock()
+		for uname, exp := range h.mutedUntil {
+			if exp <= nowMs {
+				expired = append(expired, uname)
+				delete(h.mutedUntil, uname)
+			}
+		}
+		h.mu.Unlock()
+		if len(expired) > 0 {
+			for _, u := range expired {
+				if tc := h.findClientByUsername(u); tc != nil {
+					tc.sendEvent("mute_status", map[string]any{"muted": false, "expiresAt": 0})
+					tc.sendEvent("system_notice", map[string]any{
+						"room_id": tc.roomID,
+						"text":    "🔊 Perioada de mute a expirat automat. Poți scrie din nou în chat.",
+					})
+				}
+			}
+			h.broadcastToStaff("mutes_update", h.getActiveMutes())
+		}
+	}
+}
+
+func (h *Hub) handleAuditPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = auditHTMLTemplate.Execute(w, nil)
+}
+
+func (h *Hub) handleAuditData(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	secret := strings.TrimSpace(r.Header.Get("X-Admin-Secret"))
+	if secret == "" {
+		secret = strings.TrimSpace(r.URL.Query().Get("secret"))
+	}
+	if h.resolveRole(secret) != "admin" {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Acces permis doar Adminilor."})
+		return
+	}
+	logs := h.getStaffAuditLogs(1000)
+
+	// Agregare statistici per Moderator / Admin
+	type staffSummary struct {
+		Actor  string         `json:"actor"`
+		Role   string         `json:"role"`
+		Total  int            `json:"total"`
+		Counts map[string]int `json:"counts"`
+	}
+	sumMap := make(map[string]*staffSummary)
+	for _, rec := range logs {
+		k := strings.ToLower(rec.ActorUsername) + "|" + rec.ActorRole
+		s, ok := sumMap[k]
+		if !ok {
+			s = &staffSummary{
+				Actor:  rec.ActorUsername,
+				Role:   rec.ActorRole,
+				Counts: make(map[string]int),
+			}
+			sumMap[k] = s
+		}
+		s.Total++
+		s.Counts[rec.Action]++
+	}
+	summaries := make([]*staffSummary, 0, len(sumMap))
+	for _, v := range sumMap {
+		summaries = append(summaries, v)
+	}
+	sort.Slice(summaries, func(i, j int) bool { return summaries[i].Total > summaries[j].Total })
+
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":        true,
+		"summaries": summaries,
+		"logs":      logs,
+	})
+}
+
+func (h *Hub) handleAuditDelete(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	secret := strings.TrimSpace(r.Header.Get("X-Admin-Secret"))
+	if h.resolveRole(secret) != "admin" {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Doar Adminii pot șterge intrări din jurnal."})
+		return
+	}
+	var req struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.ID <= 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "ID invalid."})
+		return
+	}
+	var createdAt int64
+	err := h.db.QueryRow(`SELECT created_at FROM staff_audit_logs WHERE id = ?`, req.ID).Scan(&createdAt)
+	if err != nil {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Înregistrarea nu există."})
+		return
+	}
+	sixMonthsAgoMs := time.Now().AddDate(0, -6, 0).UnixMilli()
+	if createdAt > sixMonthsAgoMs {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Ștergerea manuală este blocată pentru înregistrările mai noi de 6 luni."})
+		return
+	}
+	_, _ = h.db.Exec(`DELETE FROM staff_audit_logs WHERE id = ?`, req.ID)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+}
+
 func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {
 	h.mu.RLock()
 	online := len(h.clients)
@@ -2203,6 +2523,26 @@ func (h *Hub) broadcastToAdmins(eventType string, data any) {
 			case c.send <- payload:
 			default:
 			}
+		}
+	}
+}
+
+func (h *Hub) broadcastLeaderboard() {
+	staffLB := h.buildLeaderboard(true)
+	userLB := h.buildLeaderboard(false)
+	h.mu.RLock()
+	list := make([]*Client, 0, len(h.clients))
+	for c := range h.clients {
+		if c.username != "" {
+			list = append(list, c)
+		}
+	}
+	h.mu.RUnlock()
+	for _, c := range list {
+		if c.role == "admin" || c.role == "moderator" {
+			c.sendEvent("leaderboard_update", staffLB)
+		} else {
+			c.sendEvent("leaderboard_update", userLB)
 		}
 	}
 }
@@ -2431,9 +2771,16 @@ func (h *Hub) readPump(c *Client) {
 				"myVaultPerms":    map[string]bool{"canUpload": canUp, "canDownload": canDown},
 				"leaderboard":     h.buildLeaderboard(c.role == "admin" || c.role == "moderator"),
 			}
+			h.mu.RLock()
+			myMuteExp := h.mutedUntil[strings.ToLower(c.username)]
+			h.mu.RUnlock()
+			if myMuteExp > now.UnixMilli() && c.role != "admin" {
+				payload["myMute"] = map[string]any{"muted": true, "expiresAt": myMuteExp}
+			}
 			if c.role == "admin" || c.role == "moderator" {
 				payload["preferences"] = h.getPreferences(100)
 				payload["bans"] = h.getActiveBans()
+				payload["mutes"] = h.getActiveMutes()
 				payload["userPermissions"] = h.getAllUserPermissions()
 			}
 			if c.role == "admin" {
@@ -2456,8 +2803,8 @@ func (h *Hub) readPump(c *Client) {
 			c.sendEvent("leaderboard_update", h.buildLeaderboard(c.role == "admin" || c.role == "moderator"))
 
 		case "set_auto_track":
-			if c.role != "admin" {
-				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminul poate seta intervalul și fișierul automat."})
+			if c.role != "admin" && c.role != "moderator" {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii și Moderatorii pot seta fișierul automat .txt."})
 				continue
 			}
 			var p struct {
@@ -2561,6 +2908,65 @@ func (h *Hub) readPump(c *Client) {
 				_, _ = h.db.Exec(`DELETE FROM symbols WHERE id = ?`, p.ID)
 				h.broadcast("symbols_update", h.getSymbols())
 			}
+
+		case "delete_top_entry":
+			if c.role != "admin" && c.role != "moderator" {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii și Moderatorii pot șterge intrări din top."})
+				continue
+			}
+			var p struct {
+				WeekKey  string `json:"weekKey"`
+				Username string `json:"username"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			uTarget := cleanUsername(p.Username)
+			wKey := strings.TrimSpace(p.WeekKey)
+			if uTarget == "" || wKey == "" {
+				c.sendEvent("chat_error", map[string]string{"message": "Specifică săptămâna și utilizatorul."})
+				continue
+			}
+			if okDel, reason := canRoleDeleteTopWeek(c.role, wKey); !okDel {
+				c.sendEvent("chat_error", map[string]string{"message": reason})
+				continue
+			}
+			_, _ = h.db.Exec(`DELETE FROM weekly_stats WHERE week_key = ? AND LOWER(username) = LOWER(?)`, wKey, uTarget)
+			h.recordStaffAction(c.username, c.role, "delete_top_entry", uTarget, "Săptămâna: "+wKey)
+			h.broadcastLeaderboard()
+			h.broadcastUsers()
+
+		case "clear_top_week":
+			if c.role != "admin" && c.role != "moderator" {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii și Moderatorii pot șterge topurile."})
+				continue
+			}
+			var p struct {
+				WeekKey string `json:"weekKey"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			wKey := strings.TrimSpace(p.WeekKey)
+			if wKey == "all" {
+				minDays := 30
+				if c.role == "admin" {
+					minDays = 14
+				}
+				cutoff := time.Now().AddDate(0, 0, -minDays).Format("2006-01-02")
+				res, _ := h.db.Exec(`DELETE FROM weekly_stats WHERE week_key <= ?`, cutoff)
+				aff, _ := res.RowsAffected()
+				if aff == 0 {
+					c.sendEvent("chat_error", map[string]string{"message": fmt.Sprintf("Nu există topuri mai vechi de %d zile de șters.", minDays)})
+					continue
+				}
+				h.recordStaffAction(c.username, c.role, "clear_top_week", "all_eligible", fmt.Sprintf("Șterse %d intrări mai vechi de %d zile", aff, minDays))
+			} else if wKey != "" {
+				if okDel, reason := canRoleDeleteTopWeek(c.role, wKey); !okDel {
+					c.sendEvent("chat_error", map[string]string{"message": reason})
+					continue
+				}
+				_, _ = h.db.Exec(`DELETE FROM weekly_stats WHERE week_key = ?`, wKey)
+				h.recordStaffAction(c.username, c.role, "clear_top_week", wKey, "Top săptămânal șters manual")
+			}
+			h.broadcastLeaderboard()
+			h.broadcastUsers()
 
 		case "delete_transfer_entry":
 			if c.role != "admin" {
@@ -2810,6 +3216,7 @@ func (h *Hub) readPump(c *Client) {
 			_, _ = h.db.Exec(`INSERT OR IGNORE INTO bad_words (word, added_by, created_at) VALUES (?, ?, ?)`,
 				w, c.username, time.Now().UnixMilli())
 			h.reloadBadWords()
+			h.recordStaffAction(c.username, c.role, "bad_word_update", w, "Actualizare filtru cuvinte")
 			h.broadcastToStaff("bad_words_update", h.getBadWordsList())
 
 		case "remove_bad_word":
@@ -2824,6 +3231,7 @@ func (h *Hub) readPump(c *Client) {
 			w := strings.ToLower(strings.TrimSpace(p.Word))
 			_, _ = h.db.Exec(`DELETE FROM bad_words WHERE LOWER(word) = LOWER(?)`, w)
 			h.reloadBadWords()
+			h.recordStaffAction(c.username, c.role, "bad_word_update", w, "Actualizare filtru cuvinte")
 			h.broadcastToStaff("bad_words_update", h.getBadWordsList())
 
 		case "get_user_conversation":
@@ -2916,6 +3324,7 @@ func (h *Hub) readPump(c *Client) {
 			}
 			h.reloadRolesFromDB()
 			h.syncConfigFile()
+			h.recordStaffAction(c.username, c.role, "staff_key_change", "", "Modificare chei staff")
 			c.sendEvent("staff_keys_update", h.getStaffListSanitized())
 
 		case "remove_staff_key":
@@ -2942,6 +3351,7 @@ func (h *Hub) readPump(c *Client) {
 			_, _ = h.db.Exec(`DELETE FROM staff_keys WHERE id = ?`, idNum)
 			h.reloadRolesFromDB()
 			h.syncConfigFile()
+			h.recordStaffAction(c.username, c.role, "staff_key_change", "", "Modificare chei staff")
 			c.sendEvent("staff_keys_update", h.getStaffListSanitized())
 
 		case "message":
@@ -3094,6 +3504,7 @@ func (h *Hub) readPump(c *Client) {
 					continue
 				}
 				_, _ = h.db.Exec(`UPDATE messages SET deleted = 1, deleted_by = ? WHERE id = ?`, c.username, p.ID)
+				h.recordStaffAction(c.username, c.role, "delete_message", fmt.Sprintf("Msg #%d", p.ID), fmt.Sprintf("Room #%d", rmID))
 				h.broadcastToRoom(rmID, "message_deleted", map[string]any{"id": p.ID, "roomId": rmID, "deletedBy": c.username})
 			}
 
@@ -3172,6 +3583,8 @@ func (h *Hub) handleCommand(c *Client, raw string) {
 			}
 		}
 		h.executeAction(c, "mute", "username", target, "", mins, "", 0)
+	case "unmute":
+		h.executeAction(c, "unmute", "username", target, "", 0, "", 0)
 	case "kick":
 		reason := ""
 		if len(parts) >= 3 {
@@ -3225,9 +3638,32 @@ func (h *Hub) executeAction(actor *Client, action, targetType, target, duration 
 		h.mu.Lock()
 		h.mutedUntil[strings.ToLower(target)] = until
 		h.mu.Unlock()
+		h.recordStaffAction(actor.username, actor.role, "mute", target, fmt.Sprintf("%d min", minutes))
+		if tc := h.findClientByUsername(target); tc != nil {
+			tc.sendEvent("mute_status", map[string]any{"muted": true, "expiresAt": until})
+		}
+		h.broadcastToStaff("mutes_update", h.getActiveMutes())
 		h.broadcastToRoom(actor.roomID, "system_notice", map[string]any{
 			"room_id": actor.roomID,
-			"text":    fmt.Sprintf("%s a primit mute %d min de la %s.", target, minutes, actor.username),
+			"text":    fmt.Sprintf("🔇 %s a primit mute %d min de la %s (poate asculta și citi, dar nu poate scrie).", target, minutes, actor.username),
+		})
+
+	case "unmute":
+		if target == "" {
+			actor.sendEvent("chat_error", map[string]string{"message": "Specifică un nume de utilizator."})
+			return
+		}
+		h.mu.Lock()
+		delete(h.mutedUntil, strings.ToLower(target))
+		h.mu.Unlock()
+		h.recordStaffAction(actor.username, actor.role, "unmute", target, "Mute scos manual")
+		if tc := h.findClientByUsername(target); tc != nil {
+			tc.sendEvent("mute_status", map[string]any{"muted": false, "expiresAt": 0})
+		}
+		h.broadcastToStaff("mutes_update", h.getActiveMutes())
+		h.broadcastToRoom(actor.roomID, "system_notice", map[string]any{
+			"room_id": actor.roomID,
+			"text":    fmt.Sprintf("🔊 Mute-ul pentru %s a fost scos de %s.", target, actor.username),
 		})
 
 	case "kick":
@@ -3248,6 +3684,7 @@ func (h *Hub) executeAction(actor *Client, action, targetType, target, duration 
 		if reason != "" {
 			msg = reason
 		}
+		h.recordStaffAction(actor.username, actor.role, "kick", tc.username, msg)
 		tc.sendEvent("kicked", map[string]string{"reason": msg})
 		_ = tc.conn.Close()
 		h.broadcastToRoom(actor.roomID, "system_notice", map[string]any{
@@ -3289,6 +3726,7 @@ func (h *Hub) executeAction(actor *Client, action, targetType, target, duration 
 			tType = "ip"
 		}
 		durLbl, _ := h.addBanWithDuration(tType, target, duration, reason, actor.username)
+		h.recordStaffAction(actor.username, actor.role, "ban", target, durLbl+" ("+tType+")")
 
 		if tc != nil {
 			if tType == "username" && tc.ip != "" {
@@ -3318,6 +3756,7 @@ func (h *Hub) executeAction(actor *Client, action, targetType, target, duration 
 			tType = "ip"
 		}
 		h.removeBanByTarget(tType, target)
+		h.recordStaffAction(actor.username, actor.role, "unban", target, tType)
 		h.broadcastToStaff("bans_update", h.getActiveBans())
 		actor.sendEvent("system_notice", map[string]any{
 			"room_id": actor.roomID,
@@ -3331,6 +3770,7 @@ func (h *Hub) executeAction(actor *Client, action, targetType, target, duration 
 		}
 		h.setSlowMode(seconds)
 		cur := h.getSlowMode()
+		h.recordStaffAction(actor.username, actor.role, "slowmode", fmt.Sprintf("%ds", cur), "Setat slow mode")
 		h.broadcast("slowmode", map[string]int{"slowModeSeconds": cur})
 		h.broadcast("system_notice", map[string]any{
 			"room_id": actor.roomID,
@@ -3343,6 +3783,7 @@ func (h *Hub) executeAction(actor *Client, action, targetType, target, duration 
 			return
 		}
 		_, _ = h.db.Exec(`UPDATE messages SET deleted = 1, deleted_by = ? WHERE room_id = ? AND deleted = 0`, actor.username, actor.roomID)
+		h.recordStaffAction(actor.username, actor.role, "clear_room", fmt.Sprintf("Room #%d", actor.roomID), "Curățare cameră")
 		h.broadcastToRoom(actor.roomID, "cleared", map[string]any{"roomId": actor.roomID, "clearedBy": actor.username})
 	}
 }
@@ -3431,10 +3872,14 @@ button{cursor:pointer;border:none;border-radius:8px;font-weight:600;padding:6px 
 .sys{text-align:center;color:#d6deeb;background:rgba(15,19,28,0.65);border-radius:8px;font-size:.74rem;padding:3px 8px;align-self:center}
 .typing-bar{min-height:16px;padding:0 12px 2px;font-size:.73rem;color:#ffb38a}
 .reply-preview{background:var(--p2);border-top:1px solid var(--b);padding:4px 12px;display:flex;justify-content:space-between;align-items:center;font-size:.76rem}
-.sym-panel{background:rgba(15,19,28,0.85);border-top:1px solid var(--b);padding:5px 12px;display:flex;flex-direction:column;gap:4px}
-.sym-row{display:flex;gap:4px;align-items:center;flex-wrap:wrap;max-height:56px;overflow-y:auto}
-.sym-btn{background:var(--p2);color:var(--t);border:1px solid var(--b);padding:2px 6px;font-size:.76rem;border-radius:6px;display:inline-flex;align-items:center;gap:3px}
+.sym-panel{background:rgba(15,19,28,0.85);border-top:1px solid var(--b);padding:5px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.picker-pop{position:fixed;bottom:66px;left:220px;z-index:48;width:430px;max-width:94vw;background:#121722;border:1px solid rgba(255,85,0,0.6);border-radius:12px;padding:10px;box-shadow:0 20px 50px rgba(0,0,0,0.88)}
+.sym-row{display:flex;gap:5px;align-items:center;flex-wrap:wrap;max-height:220px;overflow-y:auto;padding:2px}
+.sym-btn{background:var(--p2);color:var(--t);border:1px solid var(--b);padding:4px 7px;font-size:.92rem;border-radius:8px;display:inline-flex;align-items:center;gap:4px;transition:transform .1s}
+.sym-btn:hover{border-color:var(--a);transform:scale(1.07)}
 .sym-del{color:#ff8787;font-size:.66rem;margin-left:2px}
+.drawn-em{width:26px;height:26px;vertical-align:middle;display:inline-block;margin:0 2px}
+.drawn-em-pick{width:28px;height:28px;display:block}
 .form{display:flex;gap:8px;padding:7px 12px 9px;background:var(--p);backdrop-filter:blur(8px);border-top:1px solid var(--b)}.form input{flex:1}
 
 .side{width:310px;max-width:92vw;background:var(--p);backdrop-filter:blur(10px);border-left:1px solid var(--b);padding:10px;overflow-y:auto}
@@ -3511,6 +3956,7 @@ th{background:rgba(255,255,255,0.04)}
         <button id="openVaultBtn" class="btn-g" type="button">🗄️ Dosare/Fișiere 5GB</button>
         <button id="openBadInvBtn" class="btn-g hidden" type="button">🚨 Inventar Limbaj</button>
         <button id="openAdminWinBtn" class="btn-p hidden" type="button">🛡️ Logări & Blocări Admin</button>
+        <button id="openAuditPageBtn" class="btn-p hidden" type="button">📊 Jurnal Staff (6 luni)</button>
         <button id="bUsers" class="btn-g" type="button">Online</button>
         <button id="bStaff" class="btn-g hidden" type="button">Staff & Piese</button>
         <button id="logoutBtn" class="btn-g" type="button">Ieși</button>
@@ -3536,6 +3982,7 @@ th{background:rgba(255,255,255,0.04)}
       <button id="jumpBadUserBtn" class="btn-d btn-xs" type="button">Mergi la utilizator & conversație</button>
     </div>
     <div id="alertBox" class="alert hidden"></div>
+    <div id="muteBanner" class="pinbar hidden" style="background:rgba(240,140,0,0.22);border-color:rgba(240,140,0,0.55);color:#ffe8cc">🔇 Ești pe MUTE în chat — poți asculta muzica și citi mesajele, dar nu poți scrie. Expiră automat în <strong id="muteCountdown">--</strong>.</div>
 
     <div class="body">
       <aside class="rooms-col">
@@ -3570,24 +4017,42 @@ th{background:rgba(255,255,255,0.04)}
           <button id="cancelReplyBtn" class="btn-g btn-xs" type="button">✕</button>
         </div>
 
-        <div class="sym-panel">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
-            <span class="hint" style="margin:0">Emoji & Emoticoane Radio:</span>
-            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
-              <select id="newSymKind" style="width:95px;padding:2px 6px;font-size:.72rem">
-                <option value="emoji">Emoji</option>
-                <option value="emoticon">Emoticon</option>
-              </select>
-              <input id="newSymVal" type="text" maxlength="20" placeholder="Nou..." style="width:85px;padding:2px 6px;font-size:.72rem" />
-              <button id="addSymBtn" class="btn-ok btn-xs" type="button">➕ Adaugă</button>
-              <button id="toggleSymDelBtn" class="btn-d btn-xs" type="button">🗑️ Elimină</button>
-              <label style="flex-direction:row;align-items:center;gap:3px;margin:0 0 0 4px;font-size:.72rem;color:var(--m)">
-                <input id="soundToggle" type="checkbox" style="width:auto;margin:0" /> Sunet
-              </label>
+        <div style="position:relative">
+          <div id="emojiBoxPop" class="picker-pop hidden">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+              <strong style="font-size:.8rem;color:#ffb38a">😀 Emoji (Cele mai folosite primele)</strong>
+              <button id="closeEmojiPopBtn" class="btn-d btn-xs" type="button">✕</button>
+            </div>
+            <div id="emojiBar" class="sym-row"></div>
+            <div id="emojiStaffControls" class="hidden" style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;border-top:1px solid var(--b);padding-top:6px;margin-top:6px">
+              <input id="newEmojiVal" type="text" maxlength="20" placeholder="Emoji nou..." style="flex:1;min-width:90px;padding:3px 6px;font-size:.74rem" />
+              <button id="addEmojiBtn" class="btn-ok btn-xs" type="button">➕ Adaugă</button>
+              <button id="toggleEmojiDelBtn" class="btn-d btn-xs" type="button">🗑️ Elimină</button>
             </div>
           </div>
-          <div id="emojiBar" class="sym-row"></div>
-          <div id="emoticonBar" class="sym-row"></div>
+
+          <div id="emoticonBoxPop" class="picker-pop hidden">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+              <strong style="font-size:.8rem;color:#ffb38a">🎨 Emoticoane Desenate & Radio (Cele mai folosite primele)</strong>
+              <button id="closeEmoticonPopBtn" class="btn-d btn-xs" type="button">✕</button>
+            </div>
+            <div id="emoticonBar" class="sym-row"></div>
+            <div id="emoticonStaffControls" class="hidden" style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;border-top:1px solid var(--b);padding-top:6px;margin-top:6px">
+              <input id="newEmoticonVal" type="text" maxlength="20" placeholder="Emoticon nou..." style="flex:1;min-width:90px;padding:3px 6px;font-size:.74rem" />
+              <button id="addEmoticonBtn" class="btn-ok btn-xs" type="button">➕ Adaugă</button>
+              <button id="toggleEmoticonDelBtn" class="btn-d btn-xs" type="button">🗑️ Elimină</button>
+            </div>
+          </div>
+
+          <div class="sym-panel">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <button id="openEmojiBoxBtn" class="btn-g btn-xs" type="button">😀 Emoji</button>
+              <button id="openEmoticonBoxBtn" class="btn-g btn-xs" type="button">🎨 Emoticoane Desenate</button>
+            </div>
+            <label style="flex-direction:row;align-items:center;gap:4px;margin:0;font-size:.72rem;color:var(--m)">
+              <input id="soundToggle" type="checkbox" style="width:auto;margin:0" /> Sunet
+            </label>
+          </div>
         </div>
 
         <form id="msgForm" class="form">
@@ -3614,9 +4079,18 @@ th{background:rgba(255,255,255,0.04)}
           <input id="tInput" type="text" placeholder="Nume utilizator" />
         </label>
         <div class="row">
-          <button id="muteBtn" class="btn-w btn-xs" style="flex:1" type="button">Mute 10m</button>
-          <button id="kickBtn" class="btn-w btn-xs" style="flex:1" type="button">Kick</button>
+          <select id="muteDurSelect" style="width:78px;padding:4px;font-size:.74rem">
+            <option value="5">5 min</option>
+            <option value="10" selected>10 min</option>
+            <option value="30">30 min</option>
+            <option value="60">60 min</option>
+            <option value="180">3 ore</option>
+          </select>
+          <button id="muteBtn" class="btn-w btn-xs" style="flex:1" type="button">🔇 Mute</button>
+          <button id="unmuteBtn" class="btn-ok btn-xs" style="flex:1" type="button">🔊 Scoate Mute</button>
+          <button id="kickBtn" class="btn-d btn-xs" type="button">Kick</button>
         </div>
+        <div id="activeMutesBox" style="margin-bottom:6px"></div>
 
         <h4>Blocare utilizator</h4>
         <div class="row" style="flex-wrap:wrap">
@@ -3636,11 +4110,11 @@ th{background:rgba(255,255,255,0.04)}
 
         <h4>📄 Piese din Fișier .TXT (Manual & Auto 1–30s)</h4>
         <input id="tracksFilePicker" type="file" accept=".txt,text/plain" style="margin-bottom:5px;font-size:.74rem" />
-        <input id="tracksPathInput" type="text" placeholder="Cale .txt pe PC (ex: C:\radio\piese.txt)" style="margin-bottom:5px;font-size:.74rem" />
+        <input id="tracksPathInput" type="text" placeholder="Cale exactă .txt din player (ex: C:\Radio\now_playing.txt)" style="margin-bottom:5px;font-size:.74rem" />
         <button id="importTracksBtn" class="btn-p btn-xs" style="width:100%;margin-bottom:6px" type="button">📂 Citește și Încarcă .TXT</button>
 
         <div id="autoTrackAdminBox" class="hidden card-item" style="margin-bottom:6px">
-          <div style="font-weight:700;margin-bottom:4px">⏱️ Interval citire automată .TXT: <span id="autoSecVal">10</span>s</div>
+          <div style="font-weight:700;margin-bottom:4px">⏱️ Interval citire automată .TXT: <span id="autoSecVal">1</span>s</div>
           <div class="row">
             <button id="secMinusBtn" class="btn-g btn-xs" type="button">-1s</button>
             <button id="secPlusBtn" class="btn-g btn-xs" type="button">+1s</button>
@@ -3729,7 +4203,7 @@ let symbols = [];
 let transferHistory = [];
 let userPermissions = [];
 let myVaultPerms = {canUpload: false, canDownload: false};
-let autoTrackSec = 10;
+let autoTrackSec = 1;
 let symDeleteMode = false;
 let reconnectTimer = null;
 
@@ -3846,10 +4320,23 @@ function applyBackground(enabled){
   }
 }
 
-fetch('/api/health').then(r => r.json()).then(d => {
-  applyBackground(!!d.hasCustomBg);
-  if(d.nowPlaying) document.getElementById('nowPlayingText').textContent = d.nowPlaying;
-}).catch(() => applyBackground(true));
+function pollNowPlayingAuto(){
+  fetch('/api/health?t=' + Date.now(), {cache: 'no-store'}).then(r => r.json()).then(d => {
+    if(typeof d.hasCustomBg === 'boolean') applyBackground(d.hasCustomBg);
+    if(d.nowPlaying){
+      const npEl = document.getElementById('nowPlayingText');
+      if(npEl && npEl.textContent !== d.nowPlaying){
+        npEl.textContent = d.nowPlaying;
+        if(!songHistory.length || songHistory[0] !== d.nowPlaying){
+          songHistory.unshift(d.nowPlaying);
+          if(songHistory.length > 100) songHistory.length = 100;
+        }
+      }
+    }
+  }).catch(() => {});
+}
+pollNowPlayingAuto();
+setInterval(pollNowPlayingAuto, 2000);
 
 adminLoginOpenBtn.onclick = () => {
   staffDetails.open = true;
@@ -3926,6 +4413,10 @@ loginForm.onsubmit = (e) => {
   lErr.textContent = '';
   lastSecretUsed = sInput.value.trim();
   localStorage.setItem('haimana_name', uInput.value.trim());
+  // Pornește automat playerul de muzică imediat la click pe Intră în chat (permis de browser)
+  if(audioEl.paused){
+    loadStreamCandidate(streamIdx, true);
+  }
   if(!ws || ws.readyState !== WebSocket.OPEN){
     connectWS(true);
   } else {
@@ -3968,19 +4459,118 @@ function renderCustomLinks(){
   initSiteLinkFailover();
 }
 
+const DRAWN_EMOTICONS = [
+  {code: ':pepsi:', label: 'Sticlă Pepsi', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><rect x="13" y="2" width="10" height="4" rx="1.5" fill="#e03131"/><path d="M13 6h10l3 7v18a3 3 0 0 1-3 3H13a3 3 0 0 1-3-3V13l3-7z" fill="#1864ab"/><rect x="10" y="15" width="16" height="10" fill="#1971c2"/><circle cx="18" cy="20" r="4.5" fill="#fff"/><path d="M13.6 19.5a4.5 4.5 0 0 1 8.8 0c-2-1.5-6.8 1.5-8.8 0z" fill="#e03131"/><path d="M13.6 20.8a4.5 4.5 0 0 0 8.8 0c-2 1.2-6.8-1.2-8.8 0z" fill="#1864ab"/></svg>'},
+  {code: ':fanta:', label: 'Sticlă Fanta', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><rect x="13" y="2" width="10" height="4" rx="1.5" fill="#f76707"/><path d="M13 6h10l3 8v17a3 3 0 0 1-3 3H13a3 3 0 0 1-3-3V14l3-8z" fill="#ff922b"/><rect x="10" y="15" width="16" height="10" fill="#1971c2"/><circle cx="18" cy="20" r="4.2" fill="#fd7e14"/><path d="M18 14c2-2 5-1 5 1-2 1-4 1-5-1z" fill="#40c057"/></svg>'},
+  {code: ':sampanie:', label: 'Sticlă Șampanie', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><rect x="15" y="2" width="6" height="5" rx="1" fill="#ffd43b"/><path d="M15 7h6l1 6 4 6v13a2 2 0 0 1-2 2H12a2 2 0 0 1-2-2V19l4-6 1-6z" fill="#2b8a3e"/><rect x="11" y="20" width="14" height="8" rx="1" fill="#ffd43b"/><path d="M15 7h6v3h-6z" fill="#fab005"/></svg>'},
+  {code: ':vin:', label: 'Sticlă Vin', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><rect x="15" y="2" width="6" height="4" rx="1" fill="#a61e4d"/><path d="M15 6h6v6l4 4v16a2 2 0 0 1-2 2H13a2 2 0 0 1-2-2V16l4-4V6z" fill="#5c0b1e"/><rect x="12" y="19" width="12" height="9" rx="1" fill="#fff4e6"/><circle cx="18" cy="23.5" r="2.5" fill="#c92a2a"/></svg>'},
+  {code: ':bere:', label: 'Halbă Bere', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><path d="M25 14h4a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3h-4" fill="none" stroke="#ffd43b" stroke-width="3"/><rect x="7" y="11" width="18" height="22" rx="3" fill="#f59f00"/><path d="M7 12c0-4 4-6 7-5 2-3 7-3 9 0 3 0 4 3 2 6H7z" fill="#fff9db"/><line x1="12" y1="16" x2="12" y2="29" stroke="#ffe066" stroke-width="2"/><line x1="20" y1="16" x2="20" y2="29" stroke="#ffe066" stroke-width="2"/></svg>'},
+  {code: ':cocktail:', label: 'Cocktail', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><polygon points="6,9 30,9 18,22" fill="#22d3ee"/><polygon points="9,11 27,11 18,20" fill="#ff6b6b"/><line x1="18" y1="21" x2="18" y2="32" stroke="#dee2e6" stroke-width="2.5"/><line x1="12" y1="32" x2="24" y2="32" stroke="#dee2e6" stroke-width="2.5"/><line x1="22" y1="12" x2="29" y2="4" stroke="#ffd43b" stroke-width="2"/><circle cx="29" cy="8" r="3" fill="#fcc419"/></svg>'},
+  {code: ':cafea:', label: 'Cafea Fierbinte', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><path d="M26 16h3a3 3 0 0 1 0 6h-3" fill="none" stroke="#dee2e6" stroke-width="2.5"/><path d="M7 14h19v11a7 7 0 0 1-7 7h-5a7 7 0 0 1-7-7V14z" fill="#fff"/><ellipse cx="16.5" cy="14" rx="9.5" ry="2.5" fill="#6f4e37"/><path d="M12 10c0-2 2-3 2-5M17 10c0-2 2-3 2-5M22 10c0-2 2-3 2-5" stroke="#ffd8a8" stroke-width="1.8" fill="none" stroke-linecap="round"/></svg>'},
+  {code: ':dj:', label: 'Consolă DJ', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><rect x="2" y="8" width="32" height="20" rx="4" fill="#212529" stroke="#22d3ee" stroke-width="1.8"/><circle cx="11" cy="18" r="6" fill="#343a40" stroke="#ff5500" stroke-width="1.8"/><circle cx="11" cy="18" r="2" fill="#ff5500"/><circle cx="25" cy="18" r="6" fill="#343a40" stroke="#22d3ee" stroke-width="1.8"/><circle cx="25" cy="18" r="2" fill="#22d3ee"/><rect x="16.5" y="13" width="3" height="10" rx="1" fill="#ffd43b"/></svg>'},
+  {code: ':mic:', label: 'Microfon Studio', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><rect x="13" y="4" width="10" height="16" rx="5" fill="#ced4da" stroke="#ff5500" stroke-width="1.8"/><line x1="13" y1="10" x2="23" y2="10" stroke="#495057" stroke-width="1.5"/><line x1="13" y1="14" x2="23" y2="14" stroke="#495057" stroke-width="1.5"/><path d="M9 15a9 9 0 0 0 18 0" fill="none" stroke="#ffd43b" stroke-width="2.2"/><line x1="18" y1="24" x2="18" y2="32" stroke="#ffd43b" stroke-width="2.5"/><line x1="12" y1="32" x2="24" y2="32" stroke="#ffd43b" stroke-width="2.5"/></svg>'},
+  {code: ':casti:', label: 'Căști Neon', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><path d="M6 21v-3a12 12 0 0 1 24 0v3" fill="none" stroke="#22d3ee" stroke-width="3"/><rect x="4" y="18" width="6" height="12" rx="3" fill="#ff5500"/><rect x="26" y="18" width="6" height="12" rx="3" fill="#ff5500"/></svg>'},
+  {code: ':boxa:', label: 'Boxă Bass', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><rect x="7" y="3" width="22" height="30" rx="3" fill="#2b303a" stroke="#adb5bd" stroke-width="1.5"/><circle cx="18" cy="11" r="3.5" fill="#22d3ee"/><circle cx="18" cy="23" r="6.5" fill="#111" stroke="#ff5500" stroke-width="2"/><circle cx="18" cy="23" r="2.5" fill="#ff5500"/></svg>'},
+  {code: ':eq:', label: 'Egalizator Live', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><rect x="4" y="18" width="5" height="14" rx="1.5" fill="#40c057"/><rect x="11" y="10" width="5" height="22" rx="1.5" fill="#ffd43b"/><rect x="18" y="4" width="5" height="28" rx="1.5" fill="#ff5500"/><rect x="25" y="13" width="5" height="19" rx="1.5" fill="#22d3ee"/></svg>'},
+  {code: ':inima_foc:', label: 'Inimă în Flăcări', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><path d="M18 32S5 23 5 13a7 7 0 0 1 13-3.5A7 7 0 0 1 31 13c0 10-13 19-13 19z" fill="#e03131"/><path d="M18 26c-4-3-6-6-5-10 2 2 3 1 4-2 2 2 4 4 4 7 1-1 2-2 2-3 2 3 0 6-5 8z" fill="#ffd43b"/></svg>'},
+  {code: ':trandafir:', label: 'Trandafir Roșu', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><line x1="18" y1="16" x2="18" y2="33" stroke="#2f9e44" stroke-width="2.6"/><path d="M18 25c4-3 7-2 8 1-3 2-6 1-8-1z" fill="#40c057"/><path d="M18 23c-4-3-7-2-8 1 3 2 6 1 8-1z" fill="#40c057"/><circle cx="18" cy="11" r="7" fill="#e03131"/><path d="M14 11a4 4 0 0 1 8 0c0 3-4 4-6 2" fill="none" stroke="#ff8787" stroke-width="1.8"/></svg>'},
+  {code: ':coroana:', label: 'Coroană Regală', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><polygon points="4,26 7,11 14,18 18,7 22,18 29,11 32,26" fill="#ffd43b" stroke="#f08c00" stroke-width="1.6"/><rect x="5" y="26" width="26" height="4" rx="1.5" fill="#f59f00"/><circle cx="18" cy="7" r="2.2" fill="#ff5500"/><circle cx="7" cy="11" r="1.8" fill="#22d3ee"/><circle cx="29" cy="11" r="1.8" fill="#22d3ee"/></svg>'},
+  {code: ':trofeu:', label: 'Trofeu Aur', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><path d="M10 6h16v8a8 8 0 0 1-16 0V6z" fill="#ffd43b"/><path d="M10 8H5a4 4 0 0 0 4 6M26 8h5a4 4 0 0 1-4 6" fill="none" stroke="#fab005" stroke-width="2.2"/><rect x="16" y="22" width="4" height="6" fill="#f59f00"/><rect x="11" y="28" width="14" height="4" rx="1" fill="#e67700"/></svg>'},
+  {code: ':stea_vip:', label: 'Stea VIP', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><polygon points="18,3 22.5,12.5 33,14 25.5,21.5 27.2,32 18,27 8.8,32 10.5,21.5 3,14 13.5,12.5" fill="#ffd43b" stroke="#f08c00" stroke-width="1.5"/></svg>'},
+  {code: ':tort:', label: 'Tort Festiv', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><rect x="6" y="18" width="24" height="13" rx="3" fill="#ff8787"/><path d="M6 21c3 2 6-2 9 0s6-2 9 0 6-2 6 0v-3H6v3z" fill="#fff"/><rect x="12" y="10" width="3" height="8" fill="#22d3ee"/><rect x="21" y="10" width="3" height="8" fill="#ffd43b"/><circle cx="13.5" cy="8" r="2" fill="#ff5500"/><circle cx="22.5" cy="8" r="2" fill="#ff5500"/></svg>'},
+  {code: ':cadou:', label: 'Cadou Surpriză', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><rect x="6" y="13" width="24" height="19" rx="2" fill="#e03131"/><rect x="4" y="10" width="28" height="5" rx="1.5" fill="#ff6b6b"/><rect x="16" y="10" width="4" height="22" fill="#ffd43b"/><path d="M18 10c-5-6-9-2-6 1h6zm0 0c5-6 9-2 6 1h-6z" fill="#ffd43b"/></svg>'},
+  {code: ':racheta:', label: 'Rachetă', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><path d="M18 3c6 5 8 12 7 20H11C10 15 12 8 18 3z" fill="#f1f3f5"/><circle cx="18" cy="14" r="3.5" fill="#22d3ee"/><polygon points="11,19 5,26 11,25" fill="#e03131"/><polygon points="25,19 31,26 25,25" fill="#e03131"/><polygon points="14,23 22,23 18,33" fill="#ff922b"/></svg>'},
+  {code: ':cool:', label: 'Cool cu Ochelari', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><circle cx="18" cy="18" r="15" fill="#ffd43b"/><rect x="6" y="12" width="10" height="6" rx="2" fill="#111"/><rect x="20" y="12" width="10" height="6" rx="2" fill="#111"/><line x1="16" y1="14" x2="20" y2="14" stroke="#111" stroke-width="2"/><path d="M12 24c2 3 10 3 12 0" fill="none" stroke="#111" stroke-width="2.2" stroke-linecap="round"/></svg>'},
+  {code: ':pupic:', label: 'Pupic', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><circle cx="18" cy="18" r="15" fill="#ffd43b"/><circle cx="12" cy="14" r="2.2" fill="#111"/><path d="M21 14c1.5-2 4-2 5 0" fill="none" stroke="#111" stroke-width="2.2" stroke-linecap="round"/><circle cx="18" cy="23" r="2.2" fill="#e03131"/><path d="M27 20c-1.5-2-4-1-4 1 0 2 4 4 4 4s4-2 4-4c0-2-2.5-3-4-1z" fill="#e03131"/></svg>'},
+  {code: ':vesel:', label: 'Față Veselă', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><circle cx="18" cy="18" r="15" fill="#ffd43b"/><circle cx="12.5" cy="14" r="2.2" fill="#111"/><circle cx="23.5" cy="14" r="2.2" fill="#111"/><path d="M10 20c1.5 7 14.5 7 16 0z" fill="#fff" stroke="#111" stroke-width="1.6"/></svg>'},
+  {code: ':plange:', label: 'Față care Plânge', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><circle cx="18" cy="18" r="15" fill="#ffd43b"/><circle cx="12.5" cy="14" r="2.2" fill="#111"/><circle cx="23.5" cy="14" r="2.2" fill="#111"/><path d="M12 26c2-3 10-3 12 0" fill="none" stroke="#111" stroke-width="2.2" stroke-linecap="round"/><path d="M11 17c-2 4-1 7 1 7s2-3-1-7zM25 17c2 4 1 7-1 7s-2-3 1-7z" fill="#339af0"/></svg>'},
+  {code: ':ingandurat:', label: 'Om Îngândurat', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><circle cx="18" cy="18" r="15" fill="#ffd43b"/><path d="M9 12l5 1M22 11l5-1" stroke="#111" stroke-width="2" stroke-linecap="round"/><circle cx="13" cy="15" r="2" fill="#111"/><circle cx="23" cy="15" r="2" fill="#111"/><line x1="14" y1="23" x2="22" y2="22" stroke="#111" stroke-width="2.2" stroke-linecap="round"/><path d="M12 28c2-3 5-3 6 0l1 4h-7z" fill="#f59f00" stroke="#111" stroke-width="1.2"/></svg>'},
+  {code: ':soare:', label: 'Soare Zâmbitor', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><circle cx="18" cy="18" r="8" fill="#ffd43b" stroke="#f08c00" stroke-width="1.5"/><g stroke="#fab005" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="2" x2="18" y2="6"/><line x1="18" y1="30" x2="18" y2="34"/><line x1="2" y1="18" x2="6" y2="18"/><line x1="30" y1="18" x2="34" y2="18"/><line x1="7" y1="7" x2="10" y2="10"/><line x1="26" y1="26" x2="29" y2="29"/><line x1="29" y1="7" x2="26" y2="10"/><line x1="10" y1="26" x2="7" y2="29"/></g><circle cx="15.5" cy="17" r="1.2" fill="#111"/><circle cx="20.5" cy="17" r="1.2" fill="#111"/><path d="M15 20.5c1.5 1.8 4.5 1.8 6 0" fill="none" stroke="#111" stroke-width="1.4" stroke-linecap="round"/></svg>'},
+  {code: ':luna:', label: 'Lună & Stele', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><path d="M23 5a13 13 0 1 0 8 23A10 10 0 0 1 23 5z" fill="#ffe066"/><circle cx="27" cy="10" r="1.8" fill="#fff"/><circle cx="31" cy="16" r="1.3" fill="#fff"/></svg>'},
+  {code: ':bravo:', label: 'Bravo / Aplauze', svg: '<svg viewBox="0 0 36 36" class="drawn-em"><circle cx="18" cy="18" r="15" fill="#2f9e44"/><text x="18" y="22" text-anchor="middle" font-size="10" font-weight="900" fill="#fff" font-family="sans-serif">TOP!</text></svg>'}
+];
+const DRAWN_MAP = Object.fromEntries(DRAWN_EMOTICONS.map(x => [x.code, x]));
+
+const EXTRA_EMOJIS = [
+  "💃","🕺","👯‍♀️","👯‍♂️","🤸‍♀️","🤸‍♂️",
+  "🥂","🍷","🍺","🍻","🍾","🥤",
+  "🍌","🍎","🍏","🍊",
+  "☀️","🌙","☁️","🌤️","🌈",
+  "😄","😁","😊","😂","😢","😭","🤔","😍","🥳","😎",
+  "🎵","🎶","🎧","📻","🎤","🔥","❤️","👏","🎉","⭐"
+];
+let symUsage = {};
+try { symUsage = JSON.parse(localStorage.getItem('haimana_sym_usage') || '{}') || {}; } catch(_) { symUsage = {}; }
+
+function bumpSymUsage(val){
+  symUsage[val] = (symUsage[val] || 0) + 1;
+  try { localStorage.setItem('haimana_sym_usage', JSON.stringify(symUsage)); } catch(_){}
+}
+
+function formatMessageHtml(text){
+  let safe = escapeHtml(text || '');
+  safe = safe.replace(/:[a-z0-9_]+:/g, (m) => DRAWN_MAP[m] ? DRAWN_MAP[m].svg : m);
+  return safe;
+}
+
+const emojiBoxPop = document.getElementById('emojiBoxPop');
+const emoticonBoxPop = document.getElementById('emoticonBoxPop');
+
+document.getElementById('openEmojiBoxBtn').onclick = (e) => {
+  e.stopPropagation();
+  emoticonBoxPop.classList.add('hidden');
+  emojiBoxPop.classList.toggle('hidden');
+  renderSymbols();
+};
+document.getElementById('closeEmojiPopBtn').onclick = () => emojiBoxPop.classList.add('hidden');
+
+document.getElementById('openEmoticonBoxBtn').onclick = (e) => {
+  e.stopPropagation();
+  emojiBoxPop.classList.add('hidden');
+  emoticonBoxPop.classList.toggle('hidden');
+  renderSymbols();
+};
+document.getElementById('closeEmoticonPopBtn').onclick = () => emoticonBoxPop.classList.add('hidden');
+
+document.addEventListener('click', (e) => {
+  if(!emojiBoxPop.classList.contains('hidden') && !emojiBoxPop.contains(e.target) && e.target.id !== 'openEmojiBoxBtn'){
+    emojiBoxPop.classList.add('hidden');
+  }
+  if(!emoticonBoxPop.classList.contains('hidden') && !emoticonBoxPop.contains(e.target) && e.target.id !== 'openEmoticonBoxBtn'){
+    emoticonBoxPop.classList.add('hidden');
+  }
+});
+
 function renderSymbols(){
   const eBox = document.getElementById('emojiBar');
   const mBox = document.getElementById('emoticonBar');
+  if(!eBox || !mBox) return;
   eBox.innerHTML = '';
   mBox.innerHTML = '';
 
-  (symbols || []).forEach(s => {
+  const eStaff = document.getElementById('emojiStaffControls');
+  const mStaff = document.getElementById('emoticonStaffControls');
+  if(eStaff) eStaff.classList.toggle('hidden', !canMod());
+  if(mStaff) mStaff.classList.toggle('hidden', !canMod());
+
+  // 1. Emoji list (merged DB + EXTRA_EMOJIS), sorted by most used first
+  const emojiList = [];
+  const seenEmoji = new Set();
+  (symbols || []).filter(s => s.kind !== 'emoticon').forEach(s => {
+    if(!seenEmoji.has(s.value)){ seenEmoji.add(s.value); emojiList.push(s); }
+  });
+  EXTRA_EMOJIS.forEach((em, idx) => {
+    if(!seenEmoji.has(em)){ seenEmoji.add(em); emojiList.push({id: -100 - idx, kind: 'emoji', value: em, label: em}); }
+  });
+  emojiList.sort((a, b) => (symUsage[b.value] || 0) - (symUsage[a.value] || 0));
+
+  emojiList.forEach(s => {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'sym-btn';
     btn.title = s.label || s.value;
     btn.textContent = s.value;
-    if(symDeleteMode && canMod()){
+    if(symDeleteMode && canMod() && s.id > 0){
       const x = document.createElement('span');
       x.className = 'sym-del';
       x.textContent = '✕';
@@ -3988,24 +4578,72 @@ function renderSymbols(){
       btn.appendChild(x);
     } else {
       btn.onclick = () => {
+        bumpSymUsage(s.value);
         mInput.value += (mInput.value ? ' ' : '') + s.value;
         mInput.focus();
+        renderSymbols();
       };
     }
-    if(s.kind === 'emoticon') mBox.appendChild(btn);
-    else eBox.appendChild(btn);
+    eBox.appendChild(btn);
+  });
+
+  // 2. Drawn SVG emoticons + DB text emoticons, sorted by most used first
+  const emoList = [];
+  const seenEmo = new Set();
+  DRAWN_EMOTICONS.forEach((d, idx) => {
+    seenEmo.add(d.code);
+    emoList.push({id: -500 - idx, kind: 'emoticon', value: d.code, label: d.label, svg: d.svg});
+  });
+  (symbols || []).filter(s => s.kind === 'emoticon').forEach(s => {
+    if(!seenEmo.has(s.value)){ seenEmo.add(s.value); emoList.push(s); }
+  });
+  emoList.sort((a, b) => (symUsage[b.value] || 0) - (symUsage[a.value] || 0));
+
+  emoList.forEach(s => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'sym-btn';
+    btn.title = s.label || s.value;
+    if(s.svg){
+      btn.innerHTML = s.svg;
+    } else {
+      btn.textContent = s.value;
+    }
+    if(symDeleteMode && canMod() && s.id > 0){
+      const x = document.createElement('span');
+      x.className = 'sym-del';
+      x.textContent = '✕';
+      x.onclick = (ev) => { ev.stopPropagation(); send('remove_symbol', {id: s.id}); };
+      btn.appendChild(x);
+    } else {
+      btn.onclick = () => {
+        bumpSymUsage(s.value);
+        mInput.value += (mInput.value ? ' ' : '') + s.value;
+        mInput.focus();
+        renderSymbols();
+      };
+    }
+    mBox.appendChild(btn);
   });
 }
 
-document.getElementById('addSymBtn').onclick = () => {
-  const kind = document.getElementById('newSymKind').value;
-  const value = document.getElementById('newSymVal').value.trim();
-  if(!value) return;
-  send('add_symbol', {kind, value, label: value});
-  document.getElementById('newSymVal').value = '';
+document.getElementById('addEmojiBtn').onclick = () => {
+  const val = document.getElementById('newEmojiVal').value.trim();
+  if(!val) return;
+  send('add_symbol', {kind: 'emoji', value: val, label: val});
+  document.getElementById('newEmojiVal').value = '';
 };
-
-document.getElementById('toggleSymDelBtn').onclick = () => {
+document.getElementById('toggleEmojiDelBtn').onclick = () => {
+  symDeleteMode = !symDeleteMode;
+  renderSymbols();
+};
+document.getElementById('addEmoticonBtn').onclick = () => {
+  const val = document.getElementById('newEmoticonVal').value.trim();
+  if(!val) return;
+  send('add_symbol', {kind: 'emoticon', value: val, label: val});
+  document.getElementById('newEmoticonVal').value = '';
+};
+document.getElementById('toggleEmoticonDelBtn').onclick = () => {
   symDeleteMode = !symDeleteMode;
   renderSymbols();
 };
@@ -4136,7 +4774,7 @@ function renderMsg(m){
     body.textContent = 'Mesaj șters' + (m.deleted_by ? ' de ' + m.deleted_by : '') + '.';
   } else {
     body.className = 'm-txt';
-    body.textContent = m.text;
+    body.innerHTML = formatMessageHtml(m.text);
   }
   d.append(h, body);
   return d;
@@ -4175,8 +4813,72 @@ document.getElementById('loadOlderBtn').onclick = () => {
 bUsers.onclick = () => { usersSide.classList.toggle('hidden'); if(!usersSide.classList.contains('hidden')) staffSide.classList.add('hidden'); };
 bStaff.onclick = () => { staffSide.classList.toggle('hidden'); if(!staffSide.classList.contains('hidden')) usersSide.classList.add('hidden'); };
 
-document.getElementById('muteBtn').onclick = () => send('mod_action', {action:'mute', username:tInput.value, minutes:10});
+let activeMutes = [];
+let myMuteExpiresAt = 0;
+
+function updateMuteBanner(){
+  const ban = document.getElementById('muteBanner');
+  const cd = document.getElementById('muteCountdown');
+  if(!ban || !cd) return;
+  const rem = Math.ceil((myMuteExpiresAt - Date.now()) / 1000);
+  if(myMuteExpiresAt > 0 && rem > 0 && (!me || me.role !== 'admin')){
+    const m = Math.floor(rem / 60);
+    const s = rem % 60;
+    cd.textContent = (m > 0 ? m + 'm ' : '') + s + 's';
+    ban.classList.remove('hidden');
+    mInput.disabled = true;
+    mInput.placeholder = 'Ești pe MUTE (poți asculta și citi)...';
+  } else {
+    myMuteExpiresAt = 0;
+    ban.classList.add('hidden');
+    mInput.disabled = false;
+    mInput.placeholder = 'Scrie un mesaj (@nume pentru mențiune)...';
+  }
+}
+setInterval(updateMuteBanner, 1000);
+
+function renderActiveMutes(){
+  const box = document.getElementById('activeMutesBox');
+  if(!box) return;
+  box.innerHTML = '';
+  if(!activeMutes || activeMutes.length === 0) return;
+  const h = document.createElement('div');
+  h.className = 'hint';
+  h.style.marginBottom = '4px';
+  h.textContent = '🔇 Utilizatori pe Mute (expiră automat):';
+  box.appendChild(h);
+  activeMutes.forEach(m => {
+    const row = document.createElement('div');
+    row.className = 'card-item';
+    row.style.display = 'flex';
+    row.style.justifyContent = 'space-between';
+    row.style.alignItems = 'center';
+    row.style.marginBottom = '4px';
+    row.style.padding = '4px 7px';
+    row.innerHTML = '<span><strong>' + escapeHtml(m.username) + '</strong> (' + Math.ceil(m.rem_seconds/60) + 'm)</span>';
+    const ub = document.createElement('button');
+    ub.type = 'button';
+    ub.className = 'btn-ok btn-xs';
+    ub.textContent = '🔊 Scoate';
+    ub.onclick = () => send('mod_action', {action:'unmute', username: m.username});
+    row.appendChild(ub);
+    box.appendChild(row);
+  });
+}
+
+document.getElementById('muteBtn').onclick = () => send('mod_action', {
+  action: 'mute',
+  username: tInput.value.trim(),
+  minutes: Number(document.getElementById('muteDurSelect').value) || 10
+});
+document.getElementById('unmuteBtn').onclick = () => send('mod_action', {
+  action: 'unmute',
+  username: tInput.value.trim()
+});
 document.getElementById('kickBtn').onclick = () => send('mod_action', {action:'kick', username:tInput.value});
+document.getElementById('openAuditPageBtn').onclick = () => {
+  window.open('/staff-audit?secret=' + encodeURIComponent(lastSecretUsed), '_blank', 'noopener');
+};
 document.querySelectorAll('.ban-dur-btn').forEach(btn => {
   btn.onclick = () => send('mod_action', {
     action: 'ban',
@@ -4622,7 +5324,28 @@ function renderLeaderboardModalContent(container){
     return;
   }
   const d = leaderboardData;
-  const makeListCard = (title, items) => {
+  const canDelTop = !!(me && (me.role === 'admin' || me.role === 'moderator'));
+
+  const retNote = document.createElement('div');
+  retNote.className = 'hint';
+  retNote.style.marginBottom = '6px';
+  retNote.textContent = 'ℹ️ Topurile mai vechi de 3 luni se șterg automat. Ștergere manuală: Adminii după 2 săptămâni (14 zile), Moderatorii după 1 lună (30 zile).';
+  container.appendChild(retNote);
+
+  if(canDelTop){
+    const minDays = me.role === 'admin' ? 14 : 30;
+    const modBar = document.createElement('div');
+    modBar.className = 'row';
+    modBar.style.flexWrap = 'wrap';
+    modBar.style.marginBottom = '10px';
+    modBar.innerHTML = '<button id="delAllTopBtn" class="btn-d btn-xs" type="button">🧹 Șterge Topurile Eligibile (&gt;' + minDays + ' zile)</button>';
+    modBar.querySelector('#delAllTopBtn').onclick = () => {
+      if(confirm('Ștergi manual toate topurile mai vechi de ' + minDays + ' zile?')) send('clear_top_week', {weekKey: 'all'});
+    };
+    container.appendChild(modBar);
+  }
+
+  const makeListCard = (title, items, weekKey) => {
     const card = document.createElement('div');
     card.className = 'lb-card';
     card.innerHTML = '<h4>' + escapeHtml(title) + '</h4>';
@@ -4631,7 +5354,7 @@ function renderLeaderboardModalContent(container){
       return card;
     }
     const tbl = document.createElement('table');
-    tbl.innerHTML = '<thead><tr><th>#</th><th>Utilizator</th><th>Scor</th></tr></thead><tbody></tbody>';
+    tbl.innerHTML = '<thead><tr><th>#</th><th>Utilizator</th><th>Scor</th>' + (canDelTop ? '<th>Șterge</th>' : '') + '</tr></thead><tbody></tbody>';
     const tb = tbl.querySelector('tbody');
     items.forEach(it => {
       const tr = document.createElement('tr');
@@ -4639,6 +5362,17 @@ function renderLeaderboardModalContent(container){
       tr.innerHTML = '<td><strong>' + medal + it.rank + '</strong></td>'
         + '<td><strong>' + escapeHtml(it.username) + '</strong></td>'
         + '<td>' + escapeHtml(it.display) + '</td>';
+      if(canDelTop){
+        const tdDel = document.createElement('td');
+        const db = document.createElement('button');
+        db.type = 'button';
+        db.className = 'btn-d btn-xs';
+        db.textContent = '🗑️';
+        db.title = 'Șterge manual acest utilizator din top';
+        db.onclick = () => send('delete_top_entry', {weekKey: weekKey || '', username: it.username});
+        tdDel.appendChild(db);
+        tr.appendChild(tdDel);
+      }
       tb.appendChild(tr);
     });
     card.appendChild(tbl);
@@ -4652,10 +5386,10 @@ function renderLeaderboardModalContent(container){
   const prevGrid = document.createElement('div');
   prevGrid.className = 'lb-grid';
   prevGrid.append(
-    makeListCard('👑 Top 3 General (Săptămâna trecută)', d.prev_top3_overall),
-    makeListCard('⏱️ Top 3 Timp pe Chat (Săptămâna trecută)', d.prev_top3_time),
-    makeListCard('💬 Top 3 Activitate Mesaje (Săptămâna trecută)', d.prev_top3_messages),
-    makeListCard('🎵 Top 3 Melodii & Dedicații (Săptămâna trecută)', d.prev_top3_requests)
+    makeListCard('👑 Top 3 General (Săptămâna trecută)', d.prev_top3_overall, d.prev_week_key),
+    makeListCard('⏱️ Top 3 Timp pe Chat (Săptămâna trecută)', d.prev_top3_time, d.prev_week_key),
+    makeListCard('💬 Top 3 Activitate Mesaje (Săptămâna trecută)', d.prev_top3_messages, d.prev_week_key),
+    makeListCard('🎵 Top 3 Melodii & Dedicații (Săptămâna trecută)', d.prev_top3_requests, d.prev_week_key)
   );
   prevSec.appendChild(prevGrid);
   container.appendChild(prevSec);
@@ -4671,12 +5405,39 @@ function renderLeaderboardModalContent(container){
   const curGrid = document.createElement('div');
   curGrid.className = 'lb-grid';
   curGrid.append(
-    makeListCard('⏱️ Cel mai mult timp pe chat', d.current_time),
-    makeListCard('💬 Cel mai activ pe chat', d.current_messages),
-    makeListCard('🎵 Cele mai multe melodii & dedicații', d.current_requests)
+    makeListCard('⏱️ Cel mai mult timp pe chat', d.current_time, d.current_week_key),
+    makeListCard('💬 Cel mai activ pe chat', d.current_messages, d.current_week_key),
+    makeListCard('🎵 Cele mai multe melodii & dedicații', d.current_requests, d.current_week_key)
   );
   curSec.appendChild(curGrid);
   container.appendChild(curSec);
+
+  if(Array.isArray(d.history_weeks) && d.history_weeks.length > 0){
+    const histSec = document.createElement('div');
+    histSec.style.marginTop = '14px';
+    histSec.innerHTML = '<h3 style="margin:0 0 4px;color:#a5b0c2">🗂️ Arhivă Topuri Anterioare (ultimele 3 luni)</h3>';
+    const histGrid = document.createElement('div');
+    histGrid.className = 'lb-grid';
+    d.history_weeks.forEach(hw => {
+      const card = makeListCard(hw.week_range + ' (' + hw.age_days + ' zile)', hw.entries, hw.week_key);
+      if(canDelTop){
+        const okDel = (me.role === 'admin' && hw.age_days >= 14) || (me.role === 'moderator' && hw.age_days >= 30);
+        const wBtn = document.createElement('button');
+        wBtn.type = 'button';
+        wBtn.className = (okDel ? 'btn-d' : 'btn-g') + ' btn-xs';
+        wBtn.style.marginTop = '6px';
+        wBtn.disabled = !okDel;
+        wBtn.textContent = okDel ? '🗑️ Șterge această săptămână' : ('🔒 Blocat (' + (me.role==='admin'?'minim 14 zile':'minim 30 zile') + ')');
+        wBtn.onclick = () => {
+          if(confirm('Ștergi topul din săptămâna ' + hw.week_key + '?')) send('clear_top_week', {weekKey: hw.week_key});
+        };
+        card.appendChild(wBtn);
+      }
+      histGrid.appendChild(card);
+    });
+    histSec.appendChild(histGrid);
+    container.appendChild(histSec);
+  }
 }
 
 document.getElementById('openLeaderboardBtn').onclick = () => {
@@ -4856,6 +5617,8 @@ function handleWSMessage(ev){
     if(pkt.data.myVaultPerms) myVaultPerms = pkt.data.myVaultPerms;
     if(pkt.data.preferences) preferences = pkt.data.preferences;
     if(pkt.data.bans) activeBans = pkt.data.bans;
+    if(pkt.data.mutes){ activeMutes = pkt.data.mutes; renderActiveMutes(); }
+    if(pkt.data.myMute && pkt.data.myMute.muted){ myMuteExpiresAt = pkt.data.myMute.expiresAt || 0; updateMuteBanner(); }
     if(pkt.data.userPermissions) userPermissions = pkt.data.userPermissions;
     if(pkt.data.loginLogs) loginLogs = pkt.data.loginLogs;
     if(pkt.data.autoTrackSec) autoTrackSec = pkt.data.autoTrackSec;
@@ -4866,6 +5629,9 @@ function handleWSMessage(ev){
 
     loginBox.classList.add('hidden');
     chatBox.classList.remove('hidden');
+    if(audioEl.paused){
+      loadStreamCandidate(streamIdx, true);
+    }
     myBadge.textContent = rLabel(me.role);
     myBadge.className = 'badge r-' + me.role;
 
@@ -4886,12 +5652,14 @@ function handleWSMessage(ev){
       document.getElementById('staffNowPlayBox').classList.remove('hidden');
       document.getElementById('openBadInvBtn').classList.remove('hidden');
       document.getElementById('openPrefsBtn').classList.remove('hidden');
+      document.getElementById('autoTrackAdminBox').classList.remove('hidden');
       renderBadWordsUI();
     }
     if(me.role === 'admin'){
       admBox.classList.remove('hidden');
       document.getElementById('autoTrackAdminBox').classList.remove('hidden');
       document.getElementById('openAdminWinBtn').classList.remove('hidden');
+      document.getElementById('openAuditPageBtn').classList.remove('hidden');
       document.getElementById('adminRoomCreator').classList.remove('hidden');
       document.querySelectorAll('.admin-only-dur').forEach(el => el.classList.remove('hidden'));
       renderStaffKeys(pkt.data.staffKeys);
@@ -5003,6 +5771,8 @@ function handleWSMessage(ev){
   if(pkt.type === 'leaderboard_update'){ leaderboardData = pkt.data; const c = document.getElementById('leaderboardModalContainer'); if(c && !modalBackdrop.classList.contains('hidden')) renderLeaderboardModalContent(c); }
   if(pkt.type === 'preferences_update') preferences = pkt.data || [];
   if(pkt.type === 'bans_update') activeBans = pkt.data || [];
+  if(pkt.type === 'mutes_update'){ activeMutes = pkt.data || []; renderActiveMutes(); }
+  if(pkt.type === 'mute_status'){ myMuteExpiresAt = pkt.data && pkt.data.muted ? (pkt.data.expiresAt || 0) : 0; updateMuteBanner(); }
   if(pkt.type === 'bad_words_update'){ badWords = pkt.data || []; renderBadWordsUI(); }
 
   if(pkt.type === 'bad_word_alert'){
@@ -5129,6 +5899,174 @@ function handleWSMessage(ev){
       uList.appendChild(li);
     });
   }
+}
+</script>
+</body>
+</html>`))
+
+var auditHTMLTemplate = template.Must(template.New("audit").Parse(`<!DOCTYPE html>
+<html lang="ro">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Jurnal & Statistici Staff — Haimana Radio</title>
+<style>
+:root{--bg:#0b0e14;--p:#141923;--p2:#1f2634;--t:#f5f7fb;--m:#a5b0c2;--a:#ff5500;--b:rgba(255,255,255,0.12);--d:#e03131;--ok:#2f9e44}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--t);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+.head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;background:var(--p);border:1px solid var(--b);border-radius:12px;padding:14px 18px}
+.card{background:var(--p);border:1px solid var(--b);border-radius:12px;padding:14px 18px}
+h1,h2{margin:0 0 8px}
+h1{font-size:1.25rem;color:#ffb38a}
+h2{font-size:1rem;color:#ffd43b}
+.hint{font-size:.82rem;color:var(--m)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input{background:var(--p2);border:1px solid var(--b);color:var(--t);padding:8px 10px;border-radius:8px;font-size:.9rem}
+button{cursor:pointer;border:none;border-radius:8px;font-weight:600;padding:8px 12px;font-size:.82rem}
+.btn-p{background:var(--a);color:#fff}.btn-d{background:var(--d);color:#fff}.btn-g{background:var(--p2);color:var(--t);border:1px solid var(--b)}
+button:disabled{opacity:.45;cursor:not-allowed}
+table{width:100%;border-collapse:collapse;font-size:.8rem;margin-top:8px}
+th,td{border:1px solid var(--b);padding:6px 8px;text-align:left}
+th{background:rgba(255,255,255,0.05)}
+.badge{font-size:.7rem;padding:2px 7px;border-radius:999px;font-weight:700}
+.r-admin{background:var(--a);color:#fff}.r-moderator{background:#1c7ed6;color:#fff}
+.hidden{display:none!important}
+.err{color:#ff7b7b;font-size:.85rem;margin-top:6px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div>
+      <h1>🛡️ Jurnal & Statistici Acțiuni Staff (Doar Admini)</h1>
+      <div class="hint">Fiecare acțiune specială a Moderatorilor și Adminilor este salvată automat. Ștergere automată după 6 luni; ștergerea manuală este blocată în primele 6 luni.</div>
+    </div>
+    <div class="row">
+      <button id="refreshBtn" class="btn-p hidden" type="button">🔄 Actualizează</button>
+      <a href="/" class="btn-g" style="text-decoration:none;padding:8px 12px;border-radius:8px;font-size:.82rem;font-weight:600">← Înapoi la Chat</a>
+    </div>
+  </div>
+
+  <div id="authCard" class="card">
+    <h2>Autentificare Admin</h2>
+    <div class="row">
+      <input id="secInput" type="password" placeholder="Introdu cheia de Admin..." style="min-width:260px" />
+      <button id="authBtn" class="btn-p" type="button">🔑 Deschide Statisticile</button>
+    </div>
+    <div id="authErr" class="err"></div>
+  </div>
+
+  <div id="contentArea" class="hidden" style="display:flex;flex-direction:column;gap:16px">
+    <div class="card">
+      <h2>📊 Statistici per Moderator / Admin</h2>
+      <div class="hint">Total acțiuni speciale efectuate în ultimele 6 luni.</div>
+      <table>
+        <thead><tr><th>Staff</th><th>Rol</th><th>Total Acțiuni</th><th>Detalii pe tip acțiune</th></tr></thead>
+        <tbody id="sumBody"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>📋 Jurnal Complet Acțiuni Speciale</h2>
+      <div class="hint">Înregistrările mai noi de 6 luni nu pot fi șterse manual. După 6 luni se șterg automat sau pot fi șterse manual de Admini.</div>
+      <table>
+        <thead><tr><th>Data / Ora</th><th>Staff</th><th>Rol</th><th>Acțiune</th><th>Țintă</th><th>Detalii</th><th>Ștergere (&gt;6 luni)</th></tr></thead>
+        <tbody id="logsBody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+const qParams = new URLSearchParams(location.search);
+let adminSecret = qParams.get('secret') || '';
+
+function esc(s){return String(s||'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');}
+function fDT(ts){return new Date(ts).toLocaleString('ro-RO');}
+
+async function loadAudit(){
+  const errEl = document.getElementById('authErr');
+  errEl.textContent = '';
+  try{
+    const resp = await fetch('/api/audit/data', {headers: {'X-Admin-Secret': adminSecret}});
+    const data = await resp.json();
+    if(!resp.ok || !data.ok){
+      errEl.textContent = data.error || 'Acces respins. Doar Adminii pot vedea această pagină.';
+      document.getElementById('authCard').classList.remove('hidden');
+      document.getElementById('contentArea').classList.add('hidden');
+      document.getElementById('refreshBtn').classList.add('hidden');
+      return;
+    }
+    document.getElementById('authCard').classList.add('hidden');
+    document.getElementById('contentArea').classList.remove('hidden');
+    document.getElementById('refreshBtn').classList.remove('hidden');
+
+    const sb = document.getElementById('sumBody');
+    sb.innerHTML = '';
+    (data.summaries || []).forEach(s => {
+      const tr = document.createElement('tr');
+      const details = Object.entries(s.counts || {}).map(([k,v]) => k + ': ' + v).join(' | ');
+      tr.innerHTML = '<td><strong>' + esc(s.actor) + '</strong></td>'
+        + '<td><span class="badge r-' + esc(s.role) + '">' + esc(s.role) + '</span></td>'
+        + '<td><strong>' + s.total + '</strong></td>'
+        + '<td>' + esc(details) + '</td>';
+      sb.appendChild(tr);
+    });
+    if((data.summaries || []).length === 0){
+      sb.innerHTML = '<tr><td colspan="4" class="hint">Nu există încă acțiuni înregistrate.</td></tr>';
+    }
+
+    const lb = document.getElementById('logsBody');
+    lb.innerHTML = '';
+    (data.logs || []).forEach(rec => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td>' + esc(fDT(rec.created_at)) + '</td>'
+        + '<td><strong>' + esc(rec.actor_username) + '</strong></td>'
+        + '<td><span class="badge r-' + esc(rec.actor_role) + '">' + esc(rec.actor_role) + '</span></td>'
+        + '<td><strong>' + esc(rec.action) + '</strong></td>'
+        + '<td>' + esc(rec.target) + '</td>'
+        + '<td>' + esc(rec.details) + '</td>';
+      const td = document.createElement('td');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = rec.can_delete ? 'btn-d' : 'btn-g';
+      btn.style.padding = '3px 8px';
+      btn.style.fontSize = '.72rem';
+      btn.disabled = !rec.can_delete;
+      btn.textContent = rec.can_delete ? '🗑️ Șterge' : '🔒 Protejat (<6 luni)';
+      if(rec.can_delete){
+        btn.onclick = async () => {
+          const dr = await fetch('/api/audit/delete', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-Admin-Secret': adminSecret},
+            body: JSON.stringify({id: rec.id})
+          });
+          const dres = await dr.json();
+          if(dres.ok) loadAudit();
+          else alert(dres.error || 'Nu s-a putut șterge.');
+        };
+      }
+      td.appendChild(btn);
+      tr.appendChild(td);
+      lb.appendChild(tr);
+    });
+    if((data.logs || []).length === 0){
+      lb.innerHTML = '<tr><td colspan="7" class="hint">Jurnalul este gol.</td></tr>';
+    }
+  } catch(_){
+    errEl.textContent = 'Eroare de conexiune la server.';
+  }
+}
+
+document.getElementById('authBtn').onclick = () => {
+  adminSecret = document.getElementById('secInput').value.trim();
+  loadAudit();
+};
+document.getElementById('refreshBtn').onclick = loadAudit;
+if(adminSecret){
+  document.getElementById('secInput').value = adminSecret;
+  loadAudit();
 }
 </script>
 </body>
