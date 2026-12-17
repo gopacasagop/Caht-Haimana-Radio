@@ -3792,7 +3792,7 @@ var chatHTMLTemplate = template.Must(template.New("chat").Parse(`<!DOCTYPE html>
 <html lang="ro">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
 <title>Haimana Radio Chat</title>
 <style>
 :root{
@@ -3808,7 +3808,7 @@ var chatHTMLTemplate = template.Must(template.New("chat").Parse(`<!DOCTYPE html>
   --ok:#2f9e44
 }
 *{box-sizing:border-box}
-html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--t);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;position:relative;overflow:hidden}
+html,body{margin:0;padding:0;height:100%;height:100dvh;width:100%;background:var(--bg);color:var(--t);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;position:relative;overflow:hidden;-webkit-text-size-adjust:100%}
 .bg-layer{
   position:fixed;inset:0;z-index:0;pointer-events:none;
   background-position:center center;background-size:cover;background-repeat:no-repeat;
@@ -3822,7 +3822,7 @@ html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--t);fon
   background:linear-gradient(180deg, rgba(9,12,18,0.68) 0%, rgba(9,12,18,0.84) 100%);
 }
 .hidden{display:none!important}
-.wrap{position:relative;z-index:2;height:100%;display:flex;flex-direction:column}
+.wrap{position:relative;z-index:2;height:100%;height:100dvh;display:flex;flex-direction:column;min-height:0}
 .login{margin:auto;width:100%;max-width:420px;background:var(--p);backdrop-filter:blur(8px);border:1px solid var(--b);border-radius:16px;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,0.65)}
 .login-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .login h1{margin:10px 0 4px;font-size:1.35rem}.login p{margin:0 0 16px;color:var(--m);font-size:.88rem}
@@ -3911,6 +3911,71 @@ th{background:rgba(255,255,255,0.04)}
 .lb-card{background:var(--p2);border:1px solid var(--b);border-radius:10px;padding:10px}
 .lb-card h4{margin:0 0 6px;font-size:.84rem;color:#ffd43b}
 .hint{font-size:.71rem;color:var(--m);line-height:1.35;margin:4px 0 0}
+
+.msgs{-webkit-overflow-scrolling:touch}
+.form{padding-bottom:calc(9px + env(safe-area-inset-bottom, 0px))}
+.mob-only{display:none!important}
+.drawer-backdrop{position:fixed;inset:0;z-index:38;background:rgba(0,0,0,0.62);backdrop-filter:blur(3px)}
+.ws-pill{font-size:.66rem;padding:2px 7px;border-radius:999px;font-weight:700;background:rgba(47,158,68,0.22);color:#8ce99a;border:1px solid rgba(47,158,68,0.45)}
+.ws-pill.off{background:rgba(224,49,49,0.25);color:#ffa8a8;border-color:rgba(224,49,49,0.55)}
+.mob-menu-pop{position:fixed;top:52px;right:8px;z-index:49;width:min(92vw,300px);max-height:78dvh;overflow-y:auto;background:#121722;border:1px solid rgba(255,85,0,0.5);border-radius:12px;padding:10px;display:flex;flex-direction:column;gap:6px;box-shadow:0 18px 46px rgba(0,0,0,0.88)}
+.mob-menu-pop button{width:100%;text-align:left;padding:9px 11px;font-size:.84rem}
+
+/* Mod Mobil & Tablete (auto <= 960px sau activat manual prin body.mobile-mode) */
+@media (max-width: 960px){
+  .mob-only{display:inline-flex!important;align-items:center;justify-content:center}
+  .desk-menu-btn{display:none!important}
+  .top{padding:5px 8px;gap:5px}
+  .top-l strong{font-size:.92rem}
+  .stream-bar{padding:4px 8px;gap:5px;font-size:.73rem}
+  .stream-bar audio{max-width:170px;height:26px}
+  .stream-links{display:none}
+  .body{position:relative}
+  .rooms-col{
+    position:fixed;top:0;bottom:0;left:0;z-index:42;width:min(82vw,280px);
+    transform:translateX(-105%);transition:transform .2s ease;box-shadow:6px 0 28px rgba(0,0,0,0.75)
+  }
+  .rooms-col.drawer-open{transform:translateX(0)}
+  .side{
+    position:fixed;top:0;bottom:0;right:0;z-index:42;width:min(88vw,320px);max-width:90vw;
+    box-shadow:-6px 0 28px rgba(0,0,0,0.75)
+  }
+  .picker-pop{
+    left:50%!important;transform:translateX(-50%);bottom:calc(68px + env(safe-area-inset-bottom, 0px));
+    width:min(95vw,420px);max-height:55dvh
+  }
+  .form{padding:6px 8px calc(8px + env(safe-area-inset-bottom, 0px));gap:6px}
+  .form input{font-size:16px!important;min-height:42px;padding:8px 11px}
+  .form button{min-height:42px;padding:0 14px;font-size:.88rem;flex-shrink:0}
+  .sym-panel{padding:4px 8px}
+  .sym-panel button{padding:6px 10px;font-size:.8rem}
+  .msgs{padding:6px 8px;gap:6px}
+  .msg{padding:7px 9px}
+  .modal-card{max-height:92dvh;border-radius:12px}
+  .modal-body{padding:10px 12px}
+  .modal-body table{display:block;overflow-x:auto;white-space:nowrap}
+  .login{max-width:94vw;padding:18px}
+  .login input{font-size:16px}
+}
+body.mobile-mode .mob-only{display:inline-flex!important;align-items:center;justify-content:center}
+body.mobile-mode .desk-menu-btn{display:none!important}
+body.mobile-mode .stream-links{display:none}
+body.mobile-mode .rooms-col{
+  position:fixed;top:0;bottom:0;left:0;z-index:42;width:min(82vw,280px);
+  transform:translateX(-105%);transition:transform .2s ease;box-shadow:6px 0 28px rgba(0,0,0,0.75)
+}
+body.mobile-mode .rooms-col.drawer-open{transform:translateX(0)}
+body.mobile-mode .side{
+  position:fixed;top:0;bottom:0;right:0;z-index:42;width:min(88vw,320px);max-width:90vw;
+  box-shadow:-6px 0 28px rgba(0,0,0,0.75)
+}
+body.mobile-mode .picker-pop{
+  left:50%!important;transform:translateX(-50%);bottom:calc(68px + env(safe-area-inset-bottom, 0px));
+  width:min(95vw,420px);max-height:55dvh
+}
+body.mobile-mode .form input{font-size:16px!important;min-height:42px}
+body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
+
 </style>
 </head>
 <body>
@@ -3941,26 +4006,49 @@ th{background:rgba(255,255,255,0.04)}
   <section id="chatBox" class="wrap hidden">
     <div class="top">
       <div class="top-l">
+        <button id="mobRoomsBtn" class="btn-g btn-xs mob-only" type="button">☰ Camere</button>
         <span class="dot"></span>
         <strong>Haimana Radio</strong>
         <span id="myBadge" class="badge r-user">Ascultător</span>
         <span id="curRoomLabel" class="badge r-moderator">General Radio</span>
+        <span id="wsStatusPill" class="ws-pill">Conectat</span>
       </div>
       <div class="top-r">
         <span id="onCnt" style="font-size:.74rem;color:var(--m)">0 online</span>
-        <button id="openLeaderboardBtn" class="btn-w" type="button">🏆 Clasamente</button>
-        <button id="openDedicationsBtn" class="btn-g" type="button">🎵 Dedicații</button>
-        <button id="openPrefsBtn" class="btn-g hidden" type="button">⭐ Preferințe</button>
-        <button id="openSongsBtn" class="btn-g" type="button">📜 Istoric 100 Piese</button>
-        <button id="openTransferBtn" class="btn-g" type="button">📦 Transfer 10GB & Istoric</button>
-        <button id="openVaultBtn" class="btn-g" type="button">🗄️ Dosare/Fișiere 5GB</button>
-        <button id="openBadInvBtn" class="btn-g hidden" type="button">🚨 Inventar Limbaj</button>
-        <button id="openAdminWinBtn" class="btn-p hidden" type="button">🛡️ Logări & Blocări Admin</button>
-        <button id="openAuditPageBtn" class="btn-p hidden" type="button">📊 Jurnal Staff (6 luni)</button>
-        <button id="bUsers" class="btn-g" type="button">Online</button>
-        <button id="bStaff" class="btn-g hidden" type="button">Staff & Piese</button>
-        <button id="logoutBtn" class="btn-g" type="button">Ieși</button>
+        <button id="openLeaderboardBtn" class="btn-w desk-menu-btn" type="button">🏆 Clasamente</button>
+        <button id="openDedicationsBtn" class="btn-g desk-menu-btn" type="button">🎵 Dedicații</button>
+        <button id="openPrefsBtn" class="btn-g hidden desk-menu-btn" type="button">⭐ Preferințe</button>
+        <button id="openSongsBtn" class="btn-g desk-menu-btn" type="button">📜 Istoric 100 Piese</button>
+        <button id="openTransferBtn" class="btn-g desk-menu-btn" type="button">📦 Transfer 10GB & Istoric</button>
+        <button id="openVaultBtn" class="btn-g desk-menu-btn" type="button">🗄️ Dosare/Fișiere 5GB</button>
+        <button id="openBadInvBtn" class="btn-g hidden desk-menu-btn" type="button">🚨 Inventar Limbaj</button>
+        <button id="openAdminWinBtn" class="btn-p hidden desk-menu-btn" type="button">🛡️ Logări & Blocări Admin</button>
+        <button id="openAuditPageBtn" class="btn-p hidden desk-menu-btn" type="button">📊 Jurnal Staff (6 luni)</button>
+        <button id="bUsers" class="btn-g" type="button">👥 Online</button>
+        <button id="bStaff" class="btn-g hidden" type="button">⚙️ Staff</button>
+        <button id="mobMenuBtn" class="btn-p mob-only" type="button">☰ Meniu</button>
+        <button id="toggleMobModeBtn" class="btn-g btn-xs" type="button" title="Comută între Mod Mobil și Desktop">📱 Mobil</button>
+        <button id="logoutBtn" class="btn-g desk-menu-btn" type="button">Ieși</button>
       </div>
+    </div>
+
+    <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
+    <div id="mobMenuPop" class="mob-menu-pop hidden">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+        <strong style="font-size:.86rem;color:#ffb38a">📱 Meniu Rapid</strong>
+        <button id="closeMobMenuBtn" class="btn-d btn-xs" style="width:auto" type="button">✕</button>
+      </div>
+      <button id="mBtnLeaderboard" class="btn-w" type="button">🏆 Clasamente</button>
+      <button id="mBtnDedications" class="btn-g" type="button">🎵 Dedicații</button>
+      <button id="mBtnSongs" class="btn-g" type="button">📜 Istoric 100 Piese</button>
+      <button id="mBtnTransfer" class="btn-g" type="button">📦 Transfer 10GB & Istoric</button>
+      <button id="mBtnVault" class="btn-g" type="button">🗄️ Dosare/Fișiere 5GB</button>
+      <button id="mBtnPrefs" class="btn-g hidden" type="button">⭐ Preferințe</button>
+      <button id="mBtnBadInv" class="btn-g hidden" type="button">🚨 Inventar Limbaj</button>
+      <button id="mBtnAdminWin" class="btn-p hidden" type="button">🛡️ Logări & Blocări Admin</button>
+      <button id="mBtnAudit" class="btn-p hidden" type="button">📊 Jurnal Staff (6 luni)</button>
+      <a href="http://haimanaradio.go.ro/" target="_blank" rel="noopener" class="btn-g" style="text-decoration:none;padding:9px 11px;border-radius:8px;font-size:.84rem;font-weight:600">🌐 Sait Haimana Radio</a>
+      <button id="mBtnLogout" class="btn-d" type="button">🚪 Ieși din chat</button>
     </div>
 
     <div class="stream-bar">
@@ -3985,8 +4073,11 @@ th{background:rgba(255,255,255,0.04)}
     <div id="muteBanner" class="pinbar hidden" style="background:rgba(240,140,0,0.22);border-color:rgba(240,140,0,0.55);color:#ffe8cc">🔇 Ești pe MUTE în chat — poți asculta muzica și citi mesajele, dar nu poți scrie. Expiră automat în <strong id="muteCountdown">--</strong>.</div>
 
     <div class="body">
-      <aside class="rooms-col">
-        <h4>Camere Discuții</h4>
+      <aside id="roomsCol" class="rooms-col">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <h4>Camere Discuții</h4>
+          <button id="closeRoomsBtn" class="btn-d btn-xs mob-only" type="button">✕</button>
+        </div>
         <div id="roomsList" style="display:flex;flex-direction:column;gap:6px"></div>
 
         <div id="adminRoomCreator" class="hidden" style="margin-top:8px;border-top:1px solid var(--b);padding-top:8px">
@@ -4055,14 +4146,17 @@ th{background:rgba(255,255,255,0.04)}
           </div>
         </div>
 
-        <form id="msgForm" class="form">
-          <input id="mInput" type="text" maxlength="500" placeholder="Scrie un mesaj (@nume pentru mențiune)..." autocomplete="off" />
-          <button class="btn-p" type="submit">Trimite</button>
+        <form id="msgForm" class="form" action="javascript:void(0)">
+          <input id="mInput" type="text" maxlength="500" enterkeyhint="send" placeholder="Scrie un mesaj (@nume)..." autocomplete="off" />
+          <button id="sendMsgBtn" class="btn-p" type="submit">Trimite</button>
         </form>
       </div>
 
       <aside id="usersSide" class="side">
-        <h3>Utilizatori online</h3>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <h3 style="margin:0">Utilizatori online</h3>
+          <button id="closeUsersBtn" class="btn-d btn-xs mob-only" type="button">✕</button>
+        </div>
         <ul id="uList" class="ulist"></ul>
 
         <h4>Trimite Preferință</h4>
@@ -4073,7 +4167,10 @@ th{background:rgba(255,255,255,0.04)}
       </aside>
 
       <aside id="staffSide" class="side hidden">
-        <h3>Moderare & Piese (.txt)</h3>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <h3 style="margin:0">Moderare & Piese (.txt)</h3>
+          <button id="closeStaffBtn" class="btn-d btn-xs mob-only" type="button">✕</button>
+        </div>
 
         <label>Țintă (nume sau IP)
           <input id="tInput" type="text" placeholder="Nume utilizator" />
@@ -4378,28 +4475,81 @@ function openModal(title, renderFn){
 document.getElementById('closeModalBtn').onclick = () => modalBackdrop.classList.add('hidden');
 modalBackdrop.onclick = (e) => { if(e.target === modalBackdrop) modalBackdrop.classList.add('hidden'); };
 
+let pendingQueue = [];
+let wsConnected = false;
+
+function setWsPill(online){
+  wsConnected = online;
+  const pill = document.getElementById('wsStatusPill');
+  if(!pill) return;
+  pill.textContent = online ? 'Conectat' : 'Reconectare...';
+  pill.classList.toggle('off', !online);
+}
+
 function send(type, data){
   if(ws && ws.readyState === WebSocket.OPEN){
-    ws.send(JSON.stringify({type, data}));
+    try{
+      ws.send(JSON.stringify({type, data}));
+      return true;
+    } catch(_){}
+  }
+  if(type === 'message'){
+    pendingQueue.push({type, data});
+    showAlert('Conexiunea se reface... mesajul tău se trimite automat imediat.');
+    if(!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING){
+      connectWS(true);
+    }
+  }
+  return false;
+}
+
+function flushPendingQueue(){
+  if(!ws || ws.readyState !== WebSocket.OPEN || !me) return;
+  while(pendingQueue.length > 0){
+    const item = pendingQueue.shift();
+    try{ ws.send(JSON.stringify(item)); } catch(_){ pendingQueue.unshift(item); break; }
   }
 }
 
 function connectWS(autoJoin){
-  if(ws) { try{ ws.close(); } catch(_){} }
+  if(ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)){
+    try{ ws.close(); } catch(_){}
+  }
+  setWsPill(false);
   ws = new WebSocket(proto + '//' + location.host + '/ws');
   ws.onopen = () => {
+    setWsPill(true);
     if(reconnectTimer){ clearTimeout(reconnectTimer); reconnectTimer = null; }
     if(autoJoin && uInput.value.trim()){
-      send('join', {username: uInput.value.trim(), staffSecret: sInput.value});
+      ws.send(JSON.stringify({type: 'join', data: {username: uInput.value.trim(), staffSecret: sInput.value}}));
     }
   };
+  ws.onerror = () => {
+    setWsPill(false);
+  };
   ws.onclose = () => {
+    setWsPill(false);
     if(me){
-      reconnectTimer = setTimeout(() => connectWS(true), 2500);
+      if(reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(() => connectWS(true), 1500);
     }
   };
   ws.onmessage = handleWSMessage;
 }
+
+// Pe telefon, când revii în browser sau revine semnalul, reconectăm imediat
+document.addEventListener('visibilitychange', () => {
+  if(document.visibilityState === 'visible' && me){
+    if(!ws || ws.readyState !== WebSocket.OPEN){
+      connectWS(true);
+    }
+  }
+});
+window.addEventListener('online', () => {
+  if(me && (!ws || ws.readyState !== WebSocket.OPEN)){
+    connectWS(true);
+  }
+});
 
 connectWS(!!params.get('username'));
 if(params.get('username')){
@@ -4680,6 +4830,7 @@ function renderRooms(){
       send('switch_room', {roomId: r.id});
       renderRooms();
       updateRoomLabel();
+      if(isMobileLayout()) closeAllDrawers();
       if(!audioEl.src) loadStreamCandidate(0, false);
     };
     box.appendChild(btn);
@@ -4794,15 +4945,30 @@ mInput.addEventListener('input', () => {
   }
 });
 
-msgForm.onsubmit = (e) => {
-  e.preventDefault();
+function doSendMessage(){
+  if(mInput.disabled) return;
   const v = mInput.value.trim();
   if(!v) return;
   send('message', {text: v, replyToId: replyTo ? replyTo.id : 0});
   mInput.value = '';
   replyTo = null;
   document.getElementById('replyBar').classList.add('hidden');
+  setTimeout(() => { msgs.scrollTop = msgs.scrollHeight; }, 50);
+}
+
+msgForm.onsubmit = (e) => {
+  e.preventDefault();
+  doSendMessage();
 };
+mInput.addEventListener('keydown', (e) => {
+  if(e.key === 'Enter' && !e.shiftKey){
+    e.preventDefault();
+    doSendMessage();
+  }
+});
+mInput.addEventListener('focus', () => {
+  setTimeout(() => { msgs.scrollTop = msgs.scrollHeight; }, 250);
+});
 
 document.getElementById('loadOlderBtn').onclick = () => {
   const firstMsg = msgs.querySelector('.msg');
@@ -4810,8 +4976,125 @@ document.getElementById('loadOlderBtn').onclick = () => {
   send('load_older', {roomId: currentRoomId, beforeId: Number(firstMsg.dataset.id)});
 };
 
-bUsers.onclick = () => { usersSide.classList.toggle('hidden'); if(!usersSide.classList.contains('hidden')) staffSide.classList.add('hidden'); };
-bStaff.onclick = () => { staffSide.classList.toggle('hidden'); if(!staffSide.classList.contains('hidden')) usersSide.classList.add('hidden'); };
+const roomsCol = document.getElementById('roomsCol');
+const drawerBackdrop = document.getElementById('drawerBackdrop');
+const mobMenuPop = document.getElementById('mobMenuPop');
+const toggleMobModeBtn = document.getElementById('toggleMobModeBtn');
+
+function isMobileLayout(){
+  return window.innerWidth <= 960 || document.body.classList.contains('mobile-mode');
+}
+
+function closeAllDrawers(){
+  if(roomsCol) roomsCol.classList.remove('drawer-open');
+  if(mobMenuPop) mobMenuPop.classList.add('hidden');
+  if(isMobileLayout()){
+    usersSide.classList.add('hidden');
+    staffSide.classList.add('hidden');
+  }
+  if(drawerBackdrop) drawerBackdrop.classList.add('hidden');
+}
+
+function updateBackdrop(){
+  if(!drawerBackdrop) return;
+  const open = isMobileLayout() && (
+    (roomsCol && roomsCol.classList.contains('drawer-open')) ||
+    !usersSide.classList.contains('hidden') ||
+    !staffSide.classList.contains('hidden')
+  );
+  drawerBackdrop.classList.toggle('hidden', !open);
+}
+
+function applySavedMobileMode(){
+  const pref = localStorage.getItem('haimana_mobile_mode');
+  if(pref === '1'){
+    document.body.classList.add('mobile-mode');
+  } else if(pref === '0'){
+    document.body.classList.remove('mobile-mode');
+  }
+  if(toggleMobModeBtn){
+    toggleMobModeBtn.textContent = document.body.classList.contains('mobile-mode') ? '🖥️ Desktop' : '📱 Mobil';
+  }
+  if(isMobileLayout()){
+    usersSide.classList.add('hidden');
+    staffSide.classList.add('hidden');
+  }
+}
+applySavedMobileMode();
+window.addEventListener('resize', () => {
+  if(!isMobileLayout()){
+    if(drawerBackdrop) drawerBackdrop.classList.add('hidden');
+    if(roomsCol) roomsCol.classList.remove('drawer-open');
+    if(mobMenuPop) mobMenuPop.classList.add('hidden');
+  }
+});
+
+if(toggleMobModeBtn){
+  toggleMobModeBtn.onclick = () => {
+    const next = !document.body.classList.contains('mobile-mode');
+    document.body.classList.toggle('mobile-mode', next);
+    localStorage.setItem('haimana_mobile_mode', next ? '1' : '0');
+    toggleMobModeBtn.textContent = next ? '🖥️ Desktop' : '📱 Mobil';
+    if(next){
+      closeAllDrawers();
+    } else {
+      if(drawerBackdrop) drawerBackdrop.classList.add('hidden');
+      usersSide.classList.remove('hidden');
+    }
+  };
+}
+
+if(drawerBackdrop) drawerBackdrop.onclick = closeAllDrawers;
+const mobRoomsBtn = document.getElementById('mobRoomsBtn');
+if(mobRoomsBtn) mobRoomsBtn.onclick = () => {
+  const willOpen = !roomsCol.classList.contains('drawer-open');
+  closeAllDrawers();
+  if(willOpen) roomsCol.classList.add('drawer-open');
+  updateBackdrop();
+};
+document.getElementById('closeRoomsBtn').onclick = closeAllDrawers;
+document.getElementById('closeUsersBtn').onclick = closeAllDrawers;
+document.getElementById('closeStaffBtn').onclick = closeAllDrawers;
+
+const mobMenuBtn = document.getElementById('mobMenuBtn');
+if(mobMenuBtn) mobMenuBtn.onclick = (e) => {
+  e.stopPropagation();
+  mobMenuPop.classList.toggle('hidden');
+};
+document.getElementById('closeMobMenuBtn').onclick = () => mobMenuPop.classList.add('hidden');
+
+function syncMobileMenuVisibility(){
+  document.getElementById('mBtnPrefs').classList.toggle('hidden', !canMod());
+  document.getElementById('mBtnBadInv').classList.toggle('hidden', !canMod());
+  document.getElementById('mBtnAdminWin').classList.toggle('hidden', !(me && me.role === 'admin'));
+  document.getElementById('mBtnAudit').classList.toggle('hidden', !(me && me.role === 'admin'));
+}
+
+document.getElementById('mBtnLeaderboard').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openLeaderboardBtn').click(); };
+document.getElementById('mBtnDedications').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openDedicationsBtn').click(); };
+document.getElementById('mBtnSongs').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openSongsBtn').click(); };
+document.getElementById('mBtnTransfer').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openTransferBtn').click(); };
+document.getElementById('mBtnVault').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openVaultBtn').click(); };
+document.getElementById('mBtnPrefs').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openPrefsBtn').click(); };
+document.getElementById('mBtnBadInv').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openBadInvBtn').click(); };
+document.getElementById('mBtnAdminWin').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openAdminWinBtn').click(); };
+document.getElementById('mBtnAudit').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openAuditPageBtn').click(); };
+document.getElementById('mBtnLogout').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('logoutBtn').click(); };
+
+bUsers.onclick = () => {
+  const willShow = usersSide.classList.contains('hidden');
+  if(isMobileLayout()) closeAllDrawers();
+  usersSide.classList.toggle('hidden', !willShow);
+  if(willShow) staffSide.classList.add('hidden');
+  updateBackdrop();
+};
+bStaff.onclick = () => {
+  const willShow = staffSide.classList.contains('hidden');
+  if(isMobileLayout()) closeAllDrawers();
+  staffSide.classList.toggle('hidden', !willShow);
+  if(willShow) usersSide.classList.add('hidden');
+  updateBackdrop();
+};
 
 let activeMutes = [];
 let myMuteExpiresAt = 0;
@@ -5670,8 +5953,13 @@ function handleWSMessage(ev){
     renderCustomLinks();
     renderSymbols();
     renderRooms();
+    syncMobileMenuVisibility();
+    if(isMobileLayout()){
+      closeAllDrawers();
+    }
     msgs.innerHTML = '';
     (pkt.data.messages || []).forEach(m => addEl(renderMsg(m)));
+    flushPendingQueue();
   }
 
   if(pkt.type === 'rooms_update'){
@@ -5926,7 +6214,7 @@ input{background:var(--p2);border:1px solid var(--b);color:var(--t);padding:8px 
 button{cursor:pointer;border:none;border-radius:8px;font-weight:600;padding:8px 12px;font-size:.82rem}
 .btn-p{background:var(--a);color:#fff}.btn-d{background:var(--d);color:#fff}.btn-g{background:var(--p2);color:var(--t);border:1px solid var(--b)}
 button:disabled{opacity:.45;cursor:not-allowed}
-table{width:100%;border-collapse:collapse;font-size:.8rem;margin-top:8px}
+table{width:100%;border-collapse:collapse;font-size:.8rem;margin-top:8px;display:block;overflow-x:auto;white-space:nowrap}
 th,td{border:1px solid var(--b);padding:6px 8px;text-align:left}
 th{background:rgba(255,255,255,0.05)}
 .badge{font-size:.7rem;padding:2px 7px;border-radius:999px;font-weight:700}
