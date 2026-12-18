@@ -405,8 +405,11 @@ type Hub struct {
 	activeTrivia   *ActiveTrivia
 	voiceEnabled   bool
 	antiRaidUntil  int64
-	activeGiveaway *ActiveGiveaway
-	upgrader       websocket.Upgrader
+	activeGiveaway    *ActiveGiveaway
+	welcomeBotEnabled bool
+	welcomeBotName    string
+	welcomeBotMsg     string
+	upgrader          websocket.Upgrader
 }
 
 func main() {
@@ -1099,8 +1102,17 @@ func (h *Hub) loadStateFromDB() {
 	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'dj_on_air'`).Scan(&djStr)
 	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'anti_link'`).Scan(&alStr)
 	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'anti_caps'`).Scan(&acStr)
-	var vStr string
+	var vStr, wbEnStr, wbName, wbMsg string
 	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'voice_enabled'`).Scan(&vStr)
+	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'welcome_bot_enabled'`).Scan(&wbEnStr)
+	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'welcome_bot_name'`).Scan(&wbName)
+	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'welcome_bot_msg'`).Scan(&wbMsg)
+	if strings.TrimSpace(wbName) == "" {
+		wbName = "Bot Bun Venit"
+	}
+	if strings.TrimSpace(wbMsg) == "" {
+		wbMsg = "👋 Bine ai venit pe Haimana Radio, {nume}! Dă volumul mai tare, votează piesele cu 👍/👎 și trimite dedicații din bara de sus! 🎧🔥"
+	}
 
 	autoSec := 1
 	if n, err := strconv.Atoi(autoSecStr); err == nil && n >= 1 && n <= 30 {
@@ -1132,6 +1144,9 @@ func (h *Hub) loadStateFromDB() {
 	h.antiLink = (alStr == "1")
 	h.antiCaps = (acStr == "1")
 	h.voiceEnabled = (vStr != "0")
+	h.welcomeBotEnabled = (wbEnStr != "0")
+	h.welcomeBotName = wbName
+	h.welcomeBotMsg = wbMsg
 	h.mu.Unlock()
 }
 
@@ -5131,6 +5146,13 @@ func (h *Hub) readPump(c *Client) {
 			if c.role == "founder" {
 				payload["adminManagers"] = h.getAdminManagersList()
 				payload["radioBots"] = h.getRadioBots()
+				h.mu.RLock()
+				payload["welcomeBot"] = map[string]any{
+					"enabled": h.welcomeBotEnabled,
+					"name":    h.welcomeBotName,
+					"message": h.welcomeBotMsg,
+				}
+				h.mu.RUnlock()
 			}
 
 			c.sendEvent("history", payload)
@@ -5139,6 +5161,23 @@ func (h *Hub) readPump(c *Client) {
 				"room_id": c.roomID,
 				"text":    c.username + " a intrat în chatul Haimana Radio.",
 			})
+			h.mu.RLock()
+			wbOn := h.welcomeBotEnabled
+			wbN := h.welcomeBotName
+			wbM := h.welcomeBotMsg
+			h.mu.RUnlock()
+			if wbOn && strings.TrimSpace(wbM) != "" {
+				formattedWB := strings.ReplaceAll(wbM, "{nume}", c.username)
+				formattedWB = strings.ReplaceAll(formattedWB, "{NUME}", c.username)
+				formattedWB = strings.ReplaceAll(formattedWB, "{user}", c.username)
+				if strings.TrimSpace(wbN) == "" {
+					wbN = "Bot Bun Venit"
+				}
+				h.broadcastToRoom(c.roomID, "system_notice", map[string]any{
+					"room_id": c.roomID,
+					"text":    "🤖 [" + wbN + "] " + formattedWB,
+				})
+			}
 			_, _, _, isMyBday := h.computeMemberBadge(c.username)
 			if isMyBday {
 				todayKey := now.Format("2006-01-02")
@@ -5521,6 +5560,41 @@ func (h *Hub) readPump(c *Client) {
 			_ = json.Unmarshal(ev.Data, &p)
 			_, _ = h.db.Exec(`DELETE FROM radio_bots WHERE id = ?`, p.ID)
 			c.sendEvent("radio_bots_update", h.getRadioBots())
+
+		case "set_welcome_bot":
+			if c.role != "founder" {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Fondatorul poate configura Botul de Bun Venit."})
+				continue
+			}
+			var p struct {
+				Enabled bool   `json:"enabled"`
+				Name    string `json:"name"`
+				Message string `json:"message"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			name := cleanUsername(p.Name)
+			if name == "" {
+				name = "Bot Bun Venit"
+			}
+			msg := cleanText(p.Message)
+			enStr := "0"
+			if p.Enabled {
+				enStr = "1"
+			}
+			h.mu.Lock()
+			h.welcomeBotEnabled = p.Enabled
+			h.welcomeBotName = name
+			h.welcomeBotMsg = msg
+			h.mu.Unlock()
+			_, _ = h.db.Exec(`INSERT INTO settings (key, value) VALUES ('welcome_bot_enabled', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, enStr)
+			_, _ = h.db.Exec(`INSERT INTO settings (key, value) VALUES ('welcome_bot_name', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, name)
+			_, _ = h.db.Exec(`INSERT INTO settings (key, value) VALUES ('welcome_bot_msg', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, msg)
+			h.recordStaffAction(c.username, c.role, "set_welcome_bot", name, "Activ: "+enStr)
+			c.sendEvent("welcome_bot_update", map[string]any{
+				"enabled": p.Enabled,
+				"name":    name,
+				"message": msg,
+			})
 
 		case "toggle_filter":
 			if !isStaff(c.role) {
@@ -7951,6 +8025,7 @@ let activePoll = null;
 let radioSchedule = [];
 let djOnAir = '';
 let radioBots = [];
+let welcomeBot = {enabled: true, name: 'Bot Bun Venit', message: '👋 Bine ai venit pe Haimana Radio, {nume}! Dă volumul mai tare, votează piesele cu 👍/👎 și trimite dedicații din bara de sus! 🎧🔥'};
 let antiLinkOn = false;
 let antiCapsOn = false;
 let roomLocked = false;
@@ -8293,7 +8368,56 @@ function openRadioBotsModal(){
 }
 
 function renderRadioBotsContent(container){
-  container.innerHTML = '<div class="hint">Poți adăuga oricâți boți/anunțuri diferite, fiecare cu propriul interval în minute și buton individual Activ/Pauză.</div>';
+  container.innerHTML = '';
+
+  // Sectiune 1: Bot de Bun Venit (la intrarea fiecarui membru nou)
+  const wbCard = document.createElement('div');
+  wbCard.className = 'card-item';
+  wbCard.style.borderColor = 'rgba(0,245,155,0.55)';
+  wbCard.style.background = 'rgba(0,245,155,0.06)';
+  wbCard.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">'
+    + '<strong style="color:#00f59b">👋 Bot de Bun Venit (Răspunde automat când intră cineva nou)</strong>'
+    + '<button id="wbToggleBtn" class="' + (welcomeBot.enabled ? 'btn-ok' : 'btn-d') + ' btn-xs" type="button">' + (welcomeBot.enabled ? '✅ Activ' : '⏸️ Oprit') + '</button>'
+    + '</div>'
+    + '<div class="hint" style="margin-bottom:6px">Folosește <code>{nume}</code> în mesaj — va fi înlocuit automat cu numele persoanei care intră în chat.</div>'
+    + '<div class="row" style="flex-wrap:wrap">'
+    + '<input id="wbNameInp" type="text" maxlength="24" value="' + escapeHtml(welcomeBot.name || 'Bot Bun Venit') + '" placeholder="Nume Bot..." style="width:170px" />'
+    + '<input id="wbMsgInp" type="text" maxlength="300" value="' + escapeHtml(welcomeBot.message || '') + '" placeholder="Mesaj automat cu {nume}..." style="flex:1;min-width:200px" />'
+    + '<button id="wbSaveBtn" class="btn-ok btn-xs" type="button">💾 Salvează</button>'
+    + '</div>'
+    + '<div class="row" style="flex-wrap:wrap;margin-top:4px;margin-bottom:0">'
+    + '<span class="hint" style="margin:0">Exemple rapide:</span>'
+    + '<button class="btn-g btn-xs wb-tpl" data-tpl="👋 Bine ai venit pe Haimana Radio, {nume}! Dă volumul mai tare și simte-te ca acasă! 🎧🔥" type="button">🎧 Standard</button>'
+    + '<button class="btn-g btn-xs wb-tpl" data-tpl="🎉 Salutare, {nume}! Bine ai intrat în familia Haimana Radio! Dacă vrei o piesă pe post, apasă 🎵 Dedicații din bara de sus!" type="button">🎵 Cu Dedicații</button>'
+    + '<button class="btn-g btn-xs wb-tpl" data-tpl="🔥 A intrat {nume}! Salutări din studio — hai în conversație ca să strângi insigne săptămânale! 🏅" type="button">🏅 Cu Insigne</button>'
+    + '</div>';
+  wbCard.querySelector('#wbToggleBtn').onclick = () => {
+    welcomeBot.enabled = !welcomeBot.enabled;
+    send('set_welcome_bot', {
+      enabled: welcomeBot.enabled,
+      name: wbCard.querySelector('#wbNameInp').value.trim(),
+      message: wbCard.querySelector('#wbMsgInp').value.trim()
+    });
+  };
+  wbCard.querySelector('#wbSaveBtn').onclick = () => {
+    send('set_welcome_bot', {
+      enabled: welcomeBot.enabled,
+      name: wbCard.querySelector('#wbNameInp').value.trim(),
+      message: wbCard.querySelector('#wbMsgInp').value.trim()
+    });
+    showAlert('👋 Botul de Bun Venit a fost salvat!');
+  };
+  wbCard.querySelectorAll('.wb-tpl').forEach(btn => {
+    btn.onclick = () => { wbCard.querySelector('#wbMsgInp').value = btn.dataset.tpl; };
+  });
+  container.appendChild(wbCard);
+
+  // Sectiune 2: Boti pe interval (minute)
+  const sep = document.createElement('div');
+  sep.className = 'hint';
+  sep.style.marginTop = '4px';
+  sep.textContent = '⏱️ Boți pe interval (trimit anunțuri automat la fiecare X minute):';
+  container.appendChild(sep);
   const form = document.createElement('div');
   form.className = 'card-item';
   form.innerHTML = '<div class="row" style="flex-wrap:wrap">'
@@ -10822,6 +10946,7 @@ function handleWSMessage(ev){
     if(pkt.data.ignoredUsers) ignoredUsers = pkt.data.ignoredUsers;
     if(pkt.data.myStatus) myStatusText = pkt.data.myStatus;
     if(pkt.data.radioBots) radioBots = pkt.data.radioBots;
+    if(pkt.data.welcomeBot) welcomeBot = pkt.data.welcomeBot;
     const fTools = document.getElementById('founderToolsRow');
     if(fTools) fTools.classList.toggle('hidden', !isFounder());
     if(typeof pkt.data.voiceEnabled === 'boolean') voiceEnabled = pkt.data.voiceEnabled;
@@ -10965,6 +11090,7 @@ function handleWSMessage(ev){
   if(pkt.type === 'dj_on_air_update'){ djOnAir = (pkt.data && pkt.data.djOnAir) || ''; renderDJOnAir(); const sc = document.getElementById('scheduleModalBody'); if(sc && !modalBackdrop.classList.contains('hidden')) renderScheduleContent(sc); }
   if(pkt.type === 'schedule_update'){ radioSchedule = pkt.data || []; const sc = document.getElementById('scheduleModalBody'); if(sc && !modalBackdrop.classList.contains('hidden')) renderScheduleContent(sc); }
   if(pkt.type === 'radio_bots_update'){ radioBots = pkt.data || []; const bc = document.getElementById('botsModalBody'); if(bc && !modalBackdrop.classList.contains('hidden')) renderRadioBotsContent(bc); }
+  if(pkt.type === 'welcome_bot_update'){ welcomeBot = pkt.data || welcomeBot; const bc = document.getElementById('botsModalBody'); if(bc && !modalBackdrop.classList.contains('hidden')) renderRadioBotsContent(bc); }
   if(pkt.type === 'filters_update'){ antiLinkOn = !!pkt.data.antiLink; antiCapsOn = !!pkt.data.antiCaps; syncFilterButtons(); }
   if(pkt.type === 'lockdown_update'){ if(Number(pkt.data.roomId) === Number(currentRoomId)){ roomLocked = !!pkt.data.locked; syncFilterButtons(); } }
   if(pkt.type === 'trivia_update'){ activeTrivia = pkt.data || null; renderTriviaBanner(); }
