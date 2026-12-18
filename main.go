@@ -9,6 +9,7 @@ import (
 	"html/template"
 	"io"
 	"log"
+	"math/rand"
 	"net"
 	"net/http"
 	"os"
@@ -78,9 +79,15 @@ type ChatMessage struct {
 	CreatedAt  int64  `json:"created_at"`
 	Deleted    int    `json:"deleted"`
 	DeletedBy  string `json:"deleted_by,omitempty"`
-	TopRank         int    `json:"top_rank,omitempty"`
-	TopLabel        string `json:"top_label,omitempty"`
-	CanManageAdmins bool   `json:"can_manage_admins,omitempty"`
+	TopRank         int            `json:"top_rank,omitempty"`
+	TopLabel        string         `json:"top_label,omitempty"`
+	CanManageAdmins bool           `json:"can_manage_admins,omitempty"`
+	VoiceFile       string         `json:"voice_file,omitempty"`
+	Reactions       map[string]int `json:"reactions,omitempty"`
+	MemberTenure    string         `json:"member_tenure,omitempty"`
+	ActivityBadge   string         `json:"activity_badge,omitempty"`
+	IsBirthday      bool           `json:"is_birthday,omitempty"`
+	Achievements    []string       `json:"achievements,omitempty"`
 }
 
 type LoginRecord struct {
@@ -126,6 +133,8 @@ type DedicationItem struct {
 	CreatedAt int64  `json:"created_at"`
 	TopRank   int    `json:"top_rank,omitempty"`
 	TopLabel  string `json:"top_label,omitempty"`
+	IsRead    bool   `json:"is_read,omitempty"`
+	ReadBy    string `json:"read_by,omitempty"`
 }
 
 type PreferenceItem struct {
@@ -217,6 +226,14 @@ type SongVoteSummary struct {
 	Dislikes int    `json:"dislikes"`
 }
 
+type SongVoteDetail struct {
+	Username  string `json:"username"`
+	Song      string `json:"song"`
+	Vote      int    `json:"vote"`
+	VoteLabel string `json:"vote_label"`
+	CreatedAt int64  `json:"created_at"`
+}
+
 type PollOption struct {
 	Index int    `json:"index"`
 	Text  string `json:"text"`
@@ -267,6 +284,22 @@ type ActiveTrivia struct {
 	CreatedAt int64  `json:"created_at"`
 }
 
+type ActiveGiveaway struct {
+	Active       bool     `json:"active"`
+	Title        string   `json:"title"`
+	CreatedBy    string   `json:"created_by"`
+	Participants []string `json:"participants"`
+	Winner       string   `json:"winner,omitempty"`
+	CreatedAt    int64    `json:"created_at"`
+}
+
+type StaffMacro struct {
+	ID        int64  `json:"id"`
+	Command   string `json:"command"`
+	Text      string `json:"text"`
+	CreatedBy string `json:"created_by"`
+}
+
 type UserInfo struct {
 	ID        string `json:"id"`
 	Username  string `json:"username"`
@@ -279,6 +312,11 @@ type UserInfo struct {
 	TopLabel      string `json:"top_label,omitempty"`
 	HasPendingReq   bool   `json:"has_pending_req,omitempty"`
 	CanManageAdmins bool   `json:"can_manage_admins,omitempty"`
+	MemberTenure    string `json:"member_tenure,omitempty"`
+	ActivityBadge   string `json:"activity_badge,omitempty"`
+	ActivityScore   int64  `json:"activity_score,omitempty"`
+	IsBirthday      bool     `json:"is_birthday,omitempty"`
+	Achievements    []string `json:"achievements,omitempty"`
 }
 
 type LeaderboardEntry struct {
@@ -347,6 +385,8 @@ type Hub struct {
 	avatarsDir   string
 	exportsDir   string
 	backupsDir   string
+	voiceDir      string
+	musicPrefsDir string
 	cfg          Config
 	clients      map[*Client]bool
 	mutedUntil   map[string]int64
@@ -362,8 +402,11 @@ type Hub struct {
 	antiLink      bool
 	antiCaps      bool
 	lockdownRooms map[int64]bool
-	activeTrivia  *ActiveTrivia
-	upgrader      websocket.Upgrader
+	activeTrivia   *ActiveTrivia
+	voiceEnabled   bool
+	antiRaidUntil  int64
+	activeGiveaway *ActiveGiveaway
+	upgrader       websocket.Upgrader
 }
 
 func main() {
@@ -378,11 +421,15 @@ func main() {
 	avatarsDir := filepath.Join(baseDir, "avatars")
 	exportsDir := filepath.Join(baseDir, "exports_ip_monitor")
 	backupsDir := filepath.Join(baseDir, "backups")
+	voiceDir := filepath.Join(baseDir, "voice_notes")
+	musicPrefsDir := filepath.Join(baseDir, "melodii votate si preferinte")
 	_ = os.MkdirAll(transfersDir, 0755)
 	_ = os.MkdirAll(vaultDir, 0755)
 	_ = os.MkdirAll(avatarsDir, 0755)
 	_ = os.MkdirAll(exportsDir, 0755)
 	_ = os.MkdirAll(backupsDir, 0755)
+	_ = os.MkdirAll(voiceDir, 0755)
+	_ = os.MkdirAll(musicPrefsDir, 0755)
 
 	dbPath := filepath.Join(baseDir, "haimana_chat.db")
 	db, err := sql.Open("sqlite", dbPath)
@@ -404,6 +451,9 @@ func main() {
 		avatarsDir:   avatarsDir,
 		exportsDir:    exportsDir,
 		backupsDir:    backupsDir,
+		voiceDir:      voiceDir,
+		musicPrefsDir: musicPrefsDir,
+		voiceEnabled:  true,
 		lockdownRooms: make(map[int64]bool),
 		cfg:           cfg,
 		clients:      make(map[*Client]bool),
@@ -430,6 +480,8 @@ func main() {
 	go hub.autoExportWorker()
 	go hub.radioBotsWorker()
 	go hub.dailyBackupWorker()
+	go hub.trafficStatsWorker()
+	go hub.musicPrefsExportWorker()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", hub.handleChatPage)
@@ -453,6 +505,15 @@ func main() {
 	mux.HandleFunc("/api/transfer/upload", hub.handleTransferUpload)
 	mux.HandleFunc("/api/vault/upload", hub.handleVaultUpload)
 	mux.HandleFunc("/api/files/download", hub.handleFileDownload)
+	mux.HandleFunc("/api/voice/upload", hub.handleVoiceUpload)
+	mux.HandleFunc("/api/voice/file", hub.handleVoiceFile)
+	mux.HandleFunc("/traffic-stats", hub.handleTrafficPage)
+	mux.HandleFunc("/api/traffic/data", hub.handleTrafficData)
+	mux.HandleFunc("/voted-songs", hub.handleVotedSongsPage)
+	mux.HandleFunc("/preferences-window", hub.handlePrefsWindowPage)
+	mux.HandleFunc("/api/music-prefs/data", hub.handleMusicPrefsData)
+	mux.HandleFunc("/api/music-prefs/csv", hub.handleMusicPrefsCSV)
+	mux.HandleFunc("/api/music-prefs/export-now", hub.handleMusicPrefsExportNow)
 	mux.HandleFunc("/ws", hub.handleWS)
 
 	addr := ":" + hub.cfg.Port
@@ -798,6 +859,35 @@ func initDB(db *sql.DB, defaultSlow int) error {
 			status_text TEXT DEFAULT '',
 			updated_at INTEGER NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS member_lifetime (
+			username TEXT PRIMARY KEY,
+			first_seen_at INTEGER NOT NULL,
+			total_online_seconds INTEGER NOT NULL DEFAULT 0,
+			total_messages INTEGER NOT NULL DEFAULT 0,
+			total_dedications INTEGER NOT NULL DEFAULT 0,
+			trivia_wins INTEGER NOT NULL DEFAULT 0,
+			last_birthday_wish TEXT DEFAULT ''
+		);
+		CREATE TABLE IF NOT EXISTS message_reactions (
+			message_id INTEGER NOT NULL,
+			username TEXT NOT NULL,
+			emoji TEXT NOT NULL,
+			PRIMARY KEY (message_id, username, emoji)
+		);
+		CREATE TABLE IF NOT EXISTS staff_macros (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			command TEXT NOT NULL UNIQUE,
+			text TEXT NOT NULL,
+			created_by TEXT DEFAULT '',
+			created_at INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS traffic_samples (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			day_name TEXT NOT NULL,
+			hour_num INTEGER NOT NULL,
+			online_count INTEGER NOT NULL,
+			created_at INTEGER NOT NULL
+		);
 	`)
 	if err != nil {
 		return err
@@ -814,6 +904,21 @@ func initDB(db *sql.DB, defaultSlow int) error {
 	_, _ = db.Exec(`ALTER TABLE bans ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`)
 	_, _ = db.Exec(`ALTER TABLE user_permissions ADD COLUMN can_transfer_upload INTEGER NOT NULL DEFAULT 1`)
 	_, _ = db.Exec(`ALTER TABLE user_permissions ADD COLUMN can_transfer_download INTEGER NOT NULL DEFAULT 1`)
+	_, _ = db.Exec(`ALTER TABLE messages ADD COLUMN voice_file TEXT DEFAULT ''`)
+	_, _ = db.Exec(`ALTER TABLE dedications ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0`)
+	_, _ = db.Exec(`ALTER TABLE dedications ADD COLUMN read_by TEXT DEFAULT ''`)
+	_, _ = db.Exec(`ALTER TABLE user_profiles ADD COLUMN birth_day INTEGER NOT NULL DEFAULT 0`)
+	_, _ = db.Exec(`ALTER TABLE user_profiles ADD COLUMN birth_month INTEGER NOT NULL DEFAULT 0`)
+
+	var macroCnt int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM staff_macros`).Scan(&macroCnt)
+	if macroCnt == 0 {
+		now := time.Now().UnixMilli()
+		_, _ = db.Exec(`INSERT OR IGNORE INTO staff_macros (command, text, created_by, created_at) VALUES
+			('reguli', '📜 Reguli Haimana Radio: Respectați toți ascultătorii, fără jigniri, fără spam și fără reclame externe!', 'Sistem', ?),
+			('dedicatii', '🎵 Pentru a trimite o dedicație pe post, apasă butonul „🎵 Dedicații” din bara de sus!', 'Sistem', ?),
+			('program', '📅 Vezi programul emisiunilor și DJ-ul On Air apăsând butonul „📅 Program & DJ”!', 'Sistem', ?)`, now, now, now)
+	}
 
 	var roomCnt int
 	_ = db.QueryRow(`SELECT COUNT(*) FROM rooms`).Scan(&roomCnt)
@@ -994,6 +1099,8 @@ func (h *Hub) loadStateFromDB() {
 	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'dj_on_air'`).Scan(&djStr)
 	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'anti_link'`).Scan(&alStr)
 	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'anti_caps'`).Scan(&acStr)
+	var vStr string
+	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'voice_enabled'`).Scan(&vStr)
 
 	autoSec := 1
 	if n, err := strconv.Atoi(autoSecStr); err == nil && n >= 1 && n <= 30 {
@@ -1024,6 +1131,7 @@ func (h *Hub) loadStateFromDB() {
 	h.djOnAir = djStr
 	h.antiLink = (alStr == "1")
 	h.antiCaps = (acStr == "1")
+	h.voiceEnabled = (vStr != "0")
 	h.mu.Unlock()
 }
 
@@ -1137,6 +1245,14 @@ func (h *Hub) addWeeklyStat(username string, addSec, addMsg, addReq int64) {
 			requests_count = requests_count + excluded.requests_count,
 			updated_at = excluded.updated_at
 	`, curKey, u, addSec, addMsg, addReq, nowMs)
+	h.ensureMemberLifetime(u)
+	_, _ = h.db.Exec(`
+		UPDATE member_lifetime
+		SET total_online_seconds = total_online_seconds + ?,
+		    total_messages = total_messages + ?,
+		    total_dedications = total_dedications + ?
+		WHERE LOWER(username) = LOWER(?)
+	`, addSec, addMsg, addReq, u)
 }
 
 func (h *Hub) flushClientOnlineTime(c *Client) {
@@ -1154,7 +1270,10 @@ func (h *Hub) flushClientOnlineTime(c *Client) {
 func (h *Hub) weeklyStatsWorker() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	lastWeekKey, _, _, _ := currentAndPrevWeek()
+	tickCount := 0
 	for range ticker.C {
+		tickCount++
 		h.mu.RLock()
 		list := make([]*Client, 0, len(h.clients))
 		for c := range h.clients {
@@ -1165,6 +1284,18 @@ func (h *Hub) weeklyStatsWorker() {
 		h.mu.RUnlock()
 		for _, c := range list {
 			h.flushClientOnlineTime(c)
+		}
+		curWeekKey, _, _, _ := currentAndPrevWeek()
+		if curWeekKey != lastWeekKey {
+			lastWeekKey = curWeekKey
+			h.broadcastUsers()
+			h.broadcastLeaderboard()
+			h.broadcast("system_notice", map[string]string{
+				"text": "🏅 Insignele săptămânale și clasamentele au fost actualizate automat pentru noua săptămână!",
+			})
+		} else if tickCount%4 == 0 && len(list) > 0 {
+			// Actualizare live la fiecare 2 minute pentru vechime și insigne
+			h.broadcastUsers()
 		}
 	}
 }
@@ -1403,6 +1534,18 @@ func (h *Hub) runRetentionCleanup() {
 	_, _ = h.db.Exec(`DELETE FROM staff_audit_logs WHERE created_at < ?`, sixMonthsAgoMs)
 	// Curățare ban-uri expirate (istoricul de transferuri NU se șterge automat)
 	_, _ = h.db.Exec(`DELETE FROM bans WHERE expires_at > 0 AND expires_at <= ?`, now.UnixMilli())
+	// Curățare mesaje vocale mai vechi de 24 ore și reacții orfane
+	_, _ = h.db.Exec(`DELETE FROM message_reactions WHERE message_id NOT IN (SELECT id FROM messages)`)
+	if entries, err := os.ReadDir(h.voiceDir); err == nil {
+		cutoffT := now.Add(-24 * time.Hour)
+		for _, e := range entries {
+			if !e.IsDir() {
+				if inf, err := e.Info(); err == nil && inf.ModTime().Before(cutoffT) {
+					_ = os.Remove(filepath.Join(h.voiceDir, e.Name()))
+				}
+			}
+		}
+	}
 }
 
 func (h *Hub) detectBadWords(text string) []string {
@@ -1663,7 +1806,7 @@ func (h *Hub) getUserSessionConversation(username string, sinceMs int64, untilMs
 
 func (h *Hub) getDedications(limit int) []DedicationItem {
 	rows, err := h.db.Query(`
-		SELECT id, sender, COALESCE(recipient,''), song, COALESCE(note,''), created_at
+		SELECT id, sender, COALESCE(recipient,''), song, COALESCE(note,''), created_at, COALESCE(is_read,0), COALESCE(read_by,'')
 		FROM dedications ORDER BY id DESC LIMIT ?
 	`, limit)
 	if err != nil {
@@ -1675,7 +1818,9 @@ func (h *Hub) getDedications(limit int) []DedicationItem {
 	var list []DedicationItem
 	for rows.Next() {
 		var d DedicationItem
-		if err := rows.Scan(&d.ID, &d.Sender, &d.Recipient, &d.Song, &d.Note, &d.CreatedAt); err == nil {
+		var ir int
+		if err := rows.Scan(&d.ID, &d.Sender, &d.Recipient, &d.Song, &d.Note, &d.CreatedAt, &ir, &d.ReadBy); err == nil {
+			d.IsRead = (ir != 0)
 			if rk := winners[strings.ToLower(d.Sender)]; rk > 0 {
 				d.TopRank = rk
 				d.TopLabel = topRankBadgeLabel(rk)
@@ -2925,7 +3070,7 @@ func (h *Hub) recentRoomMessages(roomID int64, beforeID int64, limit int) []Chat
 	if beforeID > 0 {
 		rows, err = h.db.Query(`
 			SELECT id, room_id, username, role, text, COALESCE(reply_to_id,0), COALESCE(reply_user,''), COALESCE(reply_text,''),
-			       has_bad_word, COALESCE(bad_words,''), created_at, deleted, COALESCE(deleted_by,'')
+			       has_bad_word, COALESCE(bad_words,''), created_at, deleted, COALESCE(deleted_by,''), COALESCE(voice_file,'')
 			FROM messages
 			WHERE room_id = ? AND id < ?
 			ORDER BY id DESC LIMIT ?
@@ -2933,7 +3078,7 @@ func (h *Hub) recentRoomMessages(roomID int64, beforeID int64, limit int) []Chat
 	} else {
 		rows, err = h.db.Query(`
 			SELECT id, room_id, username, role, text, COALESCE(reply_to_id,0), COALESCE(reply_user,''), COALESCE(reply_text,''),
-			       has_bad_word, COALESCE(bad_words,''), created_at, deleted, COALESCE(deleted_by,'')
+			       has_bad_word, COALESCE(bad_words,''), created_at, deleted, COALESCE(deleted_by,''), COALESCE(voice_file,'')
 			FROM messages
 			WHERE room_id = ?
 			ORDER BY id DESC LIMIT ?
@@ -2949,10 +3094,16 @@ func (h *Hub) recentRoomMessages(roomID int64, beforeID int64, limit int) []Chat
 	for rows.Next() {
 		var m ChatMessage
 		if err := rows.Scan(&m.ID, &m.RoomID, &m.Username, &m.Role, &m.Text, &m.ReplyToID, &m.ReplyUser, &m.ReplyText,
-			&m.HasBadWord, &m.BadWords, &m.CreatedAt, &m.Deleted, &m.DeletedBy); err == nil {
+			&m.HasBadWord, &m.BadWords, &m.CreatedAt, &m.Deleted, &m.DeletedBy, &m.VoiceFile); err == nil {
 			if (m.Role == "admin" || m.Role == "moderator") && mgrMap[strings.ToLower(m.Username)] {
 				m.CanManageAdmins = true
 			}
+			m.Reactions = h.getMessageReactions(m.ID)
+			tenure, badge, _, isBday := h.computeMemberBadge(m.Username)
+			m.MemberTenure = tenure
+			m.ActivityBadge = badge
+			m.IsBirthday = isBday
+			m.Achievements = h.computeMemberAchievements(m.Username)
 			list = append(list, m)
 		}
 	}
@@ -3935,6 +4086,622 @@ func (h *Hub) getUserStatus(username string) string {
 	return st
 }
 
+
+func (h *Hub) ensureMemberLifetime(username string) {
+	u := cleanUsername(username)
+	if u == "" {
+		return
+	}
+	var exists int
+	_ = h.db.QueryRow(`SELECT COUNT(*) FROM member_lifetime WHERE LOWER(username) = LOWER(?)`, u).Scan(&exists)
+	if exists > 0 {
+		return
+	}
+	var firstMs int64
+	_ = h.db.QueryRow(`SELECT COALESCE(MIN(created_at), 0) FROM login_logs WHERE LOWER(username) = LOWER(?)`, u).Scan(&firstMs)
+	if firstMs <= 0 {
+		firstMs = time.Now().UnixMilli()
+	}
+	_, _ = h.db.Exec(`INSERT OR IGNORE INTO member_lifetime (username, first_seen_at) VALUES (?, ?)`, u, firstMs)
+}
+
+func formatMemberTenure(firstSeenMs int64) string {
+	if firstSeenMs <= 0 {
+		return "Nou"
+	}
+	elapsed := time.Since(time.UnixMilli(firstSeenMs))
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	totalDays := int(elapsed.Hours() / 24)
+	if totalDays == 0 {
+		hrs := int(elapsed.Hours())
+		if hrs < 1 {
+			return "<1 zi"
+		}
+		return fmt.Sprintf("%d ore", hrs)
+	}
+	years := totalDays / 365
+	rem := totalDays % 365
+	months := rem / 30
+	days := rem % 30
+	var parts []string
+	if years > 0 {
+		if years == 1 {
+			parts = append(parts, "1 an")
+		} else {
+			parts = append(parts, fmt.Sprintf("%d ani", years))
+		}
+	}
+	if months > 0 {
+		if months == 1 {
+			parts = append(parts, "1 lună")
+		} else {
+			parts = append(parts, fmt.Sprintf("%d luni", months))
+		}
+	}
+	if days > 0 || len(parts) == 0 {
+		if days == 1 {
+			parts = append(parts, "1 zi")
+		} else {
+			parts = append(parts, fmt.Sprintf("%d zile", days))
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func (h *Hub) computeMemberBadge(username string) (string, string, int64, bool) {
+	u := cleanUsername(username)
+	if u == "" {
+		return "", "", 0, false
+	}
+	h.ensureMemberLifetime(u)
+	var firstSeen int64
+	_ = h.db.QueryRow(`SELECT first_seen_at FROM member_lifetime WHERE LOWER(username) = LOWER(?)`, u).Scan(&firstSeen)
+	tenure := formatMemberTenure(firstSeen)
+
+	curKey, _, prevKey, _ := currentAndPrevWeek()
+	var curSec, curMsg, curReq int64
+	_ = h.db.QueryRow(`SELECT COALESCE(online_seconds,0), COALESCE(messages_count,0), COALESCE(requests_count,0) FROM weekly_stats WHERE week_key = ? AND LOWER(username) = LOWER(?)`, curKey, u).Scan(&curSec, &curMsg, &curReq)
+	var prevSec, prevMsg, prevReq int64
+	_ = h.db.QueryRow(`SELECT COALESCE(online_seconds,0), COALESCE(messages_count,0), COALESCE(requests_count,0) FROM weekly_stats WHERE week_key = ? AND LOWER(username) = LOWER(?)`, prevKey, u).Scan(&prevSec, &prevMsg, &prevReq)
+
+	// Activitatea reală în chat (mesaje & dedicații) are greutate mult mai mare decât simpla prezență (AFK / ascultare pasivă).
+	// Se actualizează dinamic în fiecare săptămână.
+	activePts := curMsg*10 + curReq*15 + prevMsg*4 + prevReq*6
+	rawTimePts := (curSec / 600) + (prevSec / 1200)
+
+	var timePts int64
+	if activePts == 0 {
+		timePts = rawTimePts
+		if timePts > 15 {
+			timePts = 15
+		}
+	} else {
+		capTime := activePts/3 + 10
+		timePts = rawTimePts
+		if timePts > capTime {
+			timePts = capTime
+		}
+	}
+
+	score := activePts + timePts
+	var badge string
+	switch {
+	case score >= 350:
+		badge = "🌟 Sufletul Chatului"
+	case score >= 180:
+		badge = "🔥 Super Activ"
+	case score >= 80:
+		badge = "⚡ Activ"
+	case score >= 30:
+		badge = "💬 Sociabil"
+	case curSec >= 3600 || prevSec >= 3600:
+		badge = "🎧 Ascultător Pasiv"
+	default:
+		badge = "🌱 Nou"
+	}
+
+	var bDay, bMonth int
+	_ = h.db.QueryRow(`SELECT COALESCE(birth_day,0), COALESCE(birth_month,0) FROM user_profiles WHERE LOWER(username) = LOWER(?)`, u).Scan(&bDay, &bMonth)
+	now := time.Now()
+	isBday := (bDay > 0 && bMonth > 0 && bDay == now.Day() && bMonth == int(now.Month()))
+
+	return tenure, badge, score, isBday
+}
+
+
+func (h *Hub) computeMemberAchievements(username string) []string {
+	u := cleanUsername(username)
+	if u == "" {
+		return nil
+	}
+	h.ensureMemberLifetime(u)
+	var totSec, totMsg, totDed, totTriv int64
+	_ = h.db.QueryRow(`
+		SELECT COALESCE(total_online_seconds,0), COALESCE(total_messages,0), COALESCE(total_dedications,0), COALESCE(trivia_wins,0)
+		FROM member_lifetime WHERE LOWER(username) = LOWER(?)
+	`, u).Scan(&totSec, &totMsg, &totDed, &totTriv)
+
+	var out []string
+	// Mesaje cumulate
+	switch {
+	case totMsg >= 1000:
+		out = append(out, "👑 1000+ Mesaje")
+	case totMsg >= 500:
+		out = append(out, "🔥 500+ Mesaje")
+	case totMsg >= 100:
+		out = append(out, "🔥 100 Mesaje")
+	}
+	// Ore online cumulate
+	totHours := totSec / 3600
+	switch {
+	case totHours >= 200:
+		out = append(out, "🎧 200+ Ore Online")
+	case totHours >= 50:
+		out = append(out, "🎧 50 Ore Online")
+	case totHours >= 10:
+		out = append(out, "🎧 10 Ore Online")
+	}
+	// Dedicații cumulate
+	switch {
+	case totDed >= 50:
+		out = append(out, "🎵 50+ Dedicații")
+	case totDed >= 10:
+		out = append(out, "🎵 10 Dedicații")
+	}
+	// Trivia câștigate
+	switch {
+	case totTriv >= 10:
+		out = append(out, "🏆 Legendă Trivia")
+	case totTriv >= 3:
+		out = append(out, "🎯 Campion Trivia")
+	case totTriv >= 1:
+		out = append(out, "🎯 Câștigător Trivia")
+	}
+	return out
+}
+
+func (h *Hub) getMessageReactions(msgID int64) map[string]int {
+	rows, err := h.db.Query(`SELECT emoji, COUNT(*) FROM message_reactions WHERE message_id = ? GROUP BY emoji`, msgID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := make(map[string]int)
+	for rows.Next() {
+		var em string
+		var cnt int
+		if err := rows.Scan(&em, &cnt); err == nil && cnt > 0 {
+			out[em] = cnt
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (h *Hub) getStaffMacros() []StaffMacro {
+	rows, err := h.db.Query(`SELECT id, command, text, COALESCE(created_by,'') FROM staff_macros ORDER BY command ASC`)
+	if err != nil {
+		return []StaffMacro{}
+	}
+	defer rows.Close()
+	var list []StaffMacro
+	for rows.Next() {
+		var m StaffMacro
+		if err := rows.Scan(&m.ID, &m.Command, &m.Text, &m.CreatedBy); err == nil {
+			list = append(list, m)
+		}
+	}
+	if list == nil {
+		return []StaffMacro{}
+	}
+	return list
+}
+
+func (h *Hub) handleVoiceUpload(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	h.mu.RLock()
+	vOn := h.voiceEnabled
+	h.mu.RUnlock()
+	if !vOn {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Mesajele vocale sunt dezactivate temporar de Staff."})
+		return
+	}
+	sender := cleanUsername(r.Header.Get("X-Sender"))
+	roomID, _ := strconv.ParseInt(strings.TrimSpace(r.Header.Get("X-Room-Id")), 10, 64)
+	if roomID <= 0 {
+		roomID = 1
+	}
+	c := h.findClientByUsername(sender)
+	if c == nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Trebuie să fii conectat în chat."})
+		return
+	}
+	h.mu.RLock()
+	locked := h.lockdownRooms[roomID]
+	muteExp := h.mutedUntil[strings.ToLower(c.username)]
+	h.mu.RUnlock()
+	if locked && !isStaff(c.role) {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Camera este în mod Lockdown."})
+		return
+	}
+	if muteExp > time.Now().UnixMilli() && !isAdminOrAbove(c.role) {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Ești pe mute."})
+		return
+	}
+	if err := r.ParseMultipartForm(3 << 20); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Fișier audio prea mare (max 2 MB / 15 sec)."})
+		return
+	}
+	file, _, err := r.FormFile("voice")
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Lipsă înregistrare audio."})
+		return
+	}
+	defer file.Close()
+
+	fname := fmt.Sprintf("v_%d_%s.webm", time.Now().UnixNano(), sanitizeAvatarKey(c.username))
+	outPath := filepath.Join(h.voiceDir, fname)
+	out, err := os.Create(outPath)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Nu pot salva fișierul audio."})
+		return
+	}
+	_, copyErr := io.Copy(out, io.LimitReader(file, 2<<20))
+	_ = out.Close()
+	if copyErr != nil {
+		_ = os.Remove(outPath)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	nowMs := time.Now().UnixMilli()
+	res, err := h.db.Exec(`
+		INSERT INTO messages (room_id, username, role, text, ip_address, reply_to_id, reply_user, reply_text, has_bad_word, bad_words, created_at, deleted, deleted_by, voice_file)
+		VALUES (?, ?, ?, '🎙️ Mesaj vocal', ?, 0, '', '', 0, '', ?, 0, '', ?)
+	`, roomID, c.username, c.role, c.ip, nowMs, fname)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	msgID, _ := res.LastInsertId()
+	h.addWeeklyStat(c.username, 0, 1, 0)
+	winnersMap := h.getPriorityWinnersMap()
+	rk := winnersMap[strings.ToLower(c.username)]
+	tenure, badge, _, isBday := h.computeMemberBadge(c.username)
+
+	msgObj := ChatMessage{
+		ID:              msgID,
+		RoomID:          roomID,
+		Username:        c.username,
+		Role:            c.role,
+		Text:            "🎙️ Mesaj vocal",
+		VoiceFile:       fname,
+		CreatedAt:       nowMs,
+		TopRank:         rk,
+		TopLabel:        topRankBadgeLabel(rk),
+		CanManageAdmins: h.canUserManageAdmins(c.username, c.role) && c.role != "founder",
+		MemberTenure:    tenure,
+		ActivityBadge:   badge,
+		IsBirthday:      isBday,
+		Achievements:    h.computeMemberAchievements(c.username),
+	}
+	h.broadcastToRoom(roomID, "message", msgObj)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "file": fname})
+}
+
+func (h *Hub) handleVoiceFile(w http.ResponseWriter, r *http.Request) {
+	f := filepath.Base(strings.TrimSpace(r.URL.Query().Get("f")))
+	if f == "" || f == "." || f == "/" {
+		http.NotFound(w, r)
+		return
+	}
+	p := filepath.Join(h.voiceDir, f)
+	if _, err := os.Stat(p); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "audio/webm")
+	http.ServeFile(w, r, p)
+}
+
+func (h *Hub) trafficStatsWorker() {
+	recordSample := func() {
+		h.mu.RLock()
+		cnt := 0
+		for c := range h.clients {
+			if c.username != "" {
+				cnt++
+			}
+		}
+		h.mu.RUnlock()
+		now := time.Now()
+		_, _ = h.db.Exec(`INSERT INTO traffic_samples (day_name, hour_num, online_count, created_at) VALUES (?, ?, ?, ?)`,
+			romanDayName(now), now.Hour(), cnt, now.UnixMilli())
+	}
+	recordSample()
+	ticker := time.NewTicker(10 * time.Minute)
+	defer ticker.Stop()
+	for range ticker.C {
+		recordSample()
+	}
+}
+
+func (h *Hub) handleTrafficPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = trafficHTMLTemplate.Execute(w, nil)
+}
+
+func (h *Hub) handleTrafficData(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	secret := strings.TrimSpace(r.Header.Get("X-Admin-Secret"))
+	if secret == "" {
+		secret = strings.TrimSpace(r.URL.Query().Get("secret"))
+	}
+	if !isAdminOrAbove(h.resolveRole(secret)) {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Acces permis doar Fondatorului și Adminilor."})
+		return
+	}
+
+	type hourRow struct {
+		Hour    int     `json:"hour"`
+		Avg     float64 `json:"avg"`
+		Peak    int     `json:"peak"`
+		Samples int     `json:"samples"`
+	}
+	hours := make([]hourRow, 24)
+	for i := 0; i < 24; i++ {
+		hours[i].Hour = i
+	}
+	if rows, err := h.db.Query(`SELECT hour_num, AVG(online_count), MAX(online_count), COUNT(*) FROM traffic_samples GROUP BY hour_num`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var hr, pk, smp int
+			var avg float64
+			if err := rows.Scan(&hr, &avg, &pk, &smp); err == nil && hr >= 0 && hr < 24 {
+				hours[hr] = hourRow{Hour: hr, Avg: avg, Peak: pk, Samples: smp}
+			}
+		}
+	}
+
+	type dayRow struct {
+		Day     string  `json:"day"`
+		Avg     float64 `json:"avg"`
+		Peak    int     `json:"peak"`
+		Samples int     `json:"samples"`
+	}
+	dayOrder := []string{"Luni", "Marți", "Miercuri", "Joi", "Vineri", "Sâmbătă", "Duminică"}
+	dayMap := make(map[string]dayRow)
+	for _, d := range dayOrder {
+		dayMap[d] = dayRow{Day: d}
+	}
+	if rows, err := h.db.Query(`SELECT day_name, AVG(online_count), MAX(online_count), COUNT(*) FROM traffic_samples GROUP BY day_name`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var dn string
+			var avg float64
+			var pk, smp int
+			if err := rows.Scan(&dn, &avg, &pk, &smp); err == nil {
+				dayMap[dn] = dayRow{Day: dn, Avg: avg, Peak: pk, Samples: smp}
+			}
+		}
+	}
+	days := make([]dayRow, 0, len(dayOrder))
+	for _, d := range dayOrder {
+		days = append(days, dayMap[d])
+	}
+
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":    true,
+		"hours": hours,
+		"days":  days,
+	})
+}
+
+
+func (h *Hub) getSongVoteDetails(weekKey string) []SongVoteDetail {
+	var rows *sql.Rows
+	var err error
+	if strings.TrimSpace(weekKey) != "" {
+		rows, err = h.db.Query(`
+			SELECT username, song_title, vote, created_at
+			FROM song_votes
+			WHERE week_key = ?
+			ORDER BY created_at DESC LIMIT 500
+		`, weekKey)
+	} else {
+		rows, err = h.db.Query(`
+			SELECT username, song_title, vote, created_at
+			FROM song_votes
+			ORDER BY created_at DESC LIMIT 500
+		`)
+	}
+	if err != nil {
+		return []SongVoteDetail{}
+	}
+	defer rows.Close()
+	var list []SongVoteDetail
+	for rows.Next() {
+		var d SongVoteDetail
+		if err := rows.Scan(&d.Username, &d.Song, &d.Vote, &d.CreatedAt); err == nil {
+			if d.Vote == 1 {
+				d.VoteLabel = "👍 Îmi place"
+			} else {
+				d.VoteLabel = "👎 Nu-mi place"
+			}
+			list = append(list, d)
+		}
+	}
+	if list == nil {
+		return []SongVoteDetail{}
+	}
+	return list
+}
+
+func (h *Hub) writeMusicPrefsWeeklyCSVs(weekKey string) (string, error) {
+	if strings.TrimSpace(weekKey) == "" {
+		weekKey, _, _, _ = currentAndPrevWeek()
+	}
+	if err := os.MkdirAll(h.musicPrefsDir, 0755); err != nil {
+		return "", err
+	}
+
+	// 1. CSV Top Piese Votate + Detalii per Ascultător
+	votedPath := filepath.Join(h.musicPrefsDir, fmt.Sprintf("top_piese_votate_saptamana_%s.csv", weekKey))
+	vf, err := os.Create(votedPath)
+	if err != nil {
+		return "", err
+	}
+	_, _ = vf.Write([]byte{0xEF, 0xBB, 0xBF})
+	vw := csv.NewWriter(vf)
+	_ = vw.Write([]string{"Sectiune", "Nume_Ascultator", "Piesa_Votata", "Vot_Sau_Likes", "Dislikes", "Data_Ora"})
+	for _, s := range h.getWeeklyTopSongs() {
+		_ = vw.Write([]string{"TOP PIESE", "TOTAL", s.Song, strconv.Itoa(s.Likes), strconv.Itoa(s.Dislikes), weekKey})
+	}
+	for _, d := range h.getSongVoteDetails(weekKey) {
+		_ = vw.Write([]string{"VOT ASCULTATOR", d.Username, d.Song, d.VoteLabel, "", time.UnixMilli(d.CreatedAt).Format("02.01.2006 15:04")})
+	}
+	vw.Flush()
+	_ = vf.Close()
+
+	// 2. CSV Preferințe & Piese Cerute (Dedicații) per Ascultător
+	prefsPath := filepath.Join(h.musicPrefsDir, fmt.Sprintf("preferinte_si_piese_cerute_saptamana_%s.csv", weekKey))
+	pf, err := os.Create(prefsPath)
+	if err != nil {
+		return "", err
+	}
+	_, _ = pf.Write([]byte{0xEF, 0xBB, 0xBF})
+	pw := csv.NewWriter(pf)
+	_ = pw.Write([]string{"Tip", "Nume_Ascultator", "Piesa_Sau_Preferinta", "Destinatar_Detalii", "Data_Ora"})
+	for _, p := range h.getPreferences(500) {
+		_ = pw.Write([]string{"Preferinta", p.Username, p.Preference, "", time.UnixMilli(p.CreatedAt).Format("02.01.2006 15:04")})
+	}
+	for _, d := range h.getDedications(500) {
+		det := d.Note
+		if d.Recipient != "" {
+			if det != "" {
+				det = "Pentru: " + d.Recipient + " | " + det
+			} else {
+				det = "Pentru: " + d.Recipient
+			}
+		}
+		_ = pw.Write([]string{"Piesa Ceruta / Dedicatie", d.Sender, d.Song, det, time.UnixMilli(d.CreatedAt).Format("02.01.2006 15:04")})
+	}
+	pw.Flush()
+	_ = pf.Close()
+
+	return h.musicPrefsDir, nil
+}
+
+func (h *Hub) musicPrefsExportWorker() {
+	runOnce := func() {
+		curKey, _, prevKey, _ := currentAndPrevWeek()
+		_, _ = h.writeMusicPrefsWeeklyCSVs(curKey)
+		_, _ = h.writeMusicPrefsWeeklyCSVs(prevKey)
+	}
+	runOnce()
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for range ticker.C {
+		runOnce()
+	}
+}
+
+func (h *Hub) handleVotedSongsPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = votedSongsHTMLTemplate.Execute(w, nil)
+}
+
+func (h *Hub) handlePrefsWindowPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = prefsWindowHTMLTemplate.Execute(w, nil)
+}
+
+func (h *Hub) handleMusicPrefsData(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	curKey, curRange, _, _ := currentAndPrevWeek()
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":           true,
+		"weekKey":      curKey,
+		"weekRange":    curRange,
+		"exportFolder": "melodii votate si preferinte",
+		"topSongs":     h.getWeeklyTopSongs(),
+		"voteDetails":  h.getSongVoteDetails(""),
+		"preferences":  h.getPreferences(300),
+		"dedications":  h.getDedications(300),
+	})
+}
+
+func (h *Hub) handleMusicPrefsCSV(w http.ResponseWriter, r *http.Request) {
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+	curKey, _, _, _ := currentAndPrevWeek()
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	if kind == "prefs" {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", fmt.Sprintf("preferinte_si_piese_cerute_%s.csv", curKey)))
+		_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
+		cw := csv.NewWriter(w)
+		_ = cw.Write([]string{"Tip", "Nume_Ascultator", "Piesa_Sau_Preferinta", "Destinatar_Detalii", "Data_Ora"})
+		for _, p := range h.getPreferences(500) {
+			_ = cw.Write([]string{"Preferinta", p.Username, p.Preference, "", time.UnixMilli(p.CreatedAt).Format("02.01.2006 15:04")})
+		}
+		for _, d := range h.getDedications(500) {
+			det := d.Note
+			if d.Recipient != "" {
+				if det != "" {
+					det = "Pentru: " + d.Recipient + " | " + det
+				} else {
+					det = "Pentru: " + d.Recipient
+				}
+			}
+			_ = cw.Write([]string{"Piesa Ceruta / Dedicatie", d.Sender, d.Song, det, time.UnixMilli(d.CreatedAt).Format("02.01.2006 15:04")})
+		}
+		cw.Flush()
+		return
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", fmt.Sprintf("top_piese_votate_%s.csv", curKey)))
+	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{"Sectiune", "Nume_Ascultator", "Piesa_Votata", "Vot_Sau_Likes", "Dislikes", "Data_Ora"})
+	for _, s := range h.getWeeklyTopSongs() {
+		_ = cw.Write([]string{"TOP PIESE", "TOTAL", s.Song, strconv.Itoa(s.Likes), strconv.Itoa(s.Dislikes), curKey})
+	}
+	for _, d := range h.getSongVoteDetails("") {
+		_ = cw.Write([]string{"VOT ASCULTATOR", d.Username, d.Song, d.VoteLabel, "", time.UnixMilli(d.CreatedAt).Format("02.01.2006 15:04")})
+	}
+	cw.Flush()
+}
+
+func (h *Hub) handleMusicPrefsExportNow(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	curKey, _, _, _ := currentAndPrevWeek()
+	dir, err := h.writeMusicPrefsWeeklyCSVs(curKey)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "folder": dir})
+}
+
 func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {
 	h.mu.RLock()
 	online := len(h.clients)
@@ -4097,18 +4864,24 @@ func (h *Hub) broadcastUsers() {
 		alertExp := h.badWordAlert[strings.ToLower(c.username)]
 		h.mu.RUnlock()
 		rk := winners[strings.ToLower(c.username)]
+		tenure, actBadge, actScore, isBday := h.computeMemberBadge(c.username)
 		users = append(users, UserInfo{
-			ID:            c.id,
-			Username:      c.username,
-			Role:          c.role,
-			RoomID:        c.roomID,
-			BadAlert:      alertExp > nowMs,
-			BadCount:      h.getUserBadCount(c.username),
-			SessionAt:     c.joinedAt,
-			TopRank:       rk,
-			TopLabel:      topRankBadgeLabel(rk),
+			ID:              c.id,
+			Username:        c.username,
+			Role:            c.role,
+			RoomID:          c.roomID,
+			BadAlert:        alertExp > nowMs,
+			BadCount:        h.getUserBadCount(c.username),
+			SessionAt:       c.joinedAt,
+			TopRank:         rk,
+			TopLabel:        topRankBadgeLabel(rk),
 			HasPendingReq:   pendingMap[strings.ToLower(c.username)],
 			CanManageAdmins: h.canUserManageAdmins(c.username, c.role) && c.role != "founder",
+			MemberTenure:    tenure,
+			ActivityBadge:   actBadge,
+			ActivityScore:   actScore,
+			IsBirthday:      isBday,
+			Achievements:    h.computeMemberAchievements(c.username),
 		})
 	}
 	sort.SliceStable(users, func(i, j int) bool {
@@ -4248,6 +5021,17 @@ func (h *Hub) readPump(c *Client) {
 					continue
 				}
 			}
+			h.mu.RLock()
+			arUntil := h.antiRaidUntil
+			h.mu.RUnlock()
+			if arUntil > time.Now().UnixMilli() && !isStaff(role) {
+				var knownIP int
+				_ = h.db.QueryRow(`SELECT COUNT(*) FROM login_logs WHERE ip_address = ?`, c.ip).Scan(&knownIP)
+				if knownIP == 0 {
+					c.sendEvent("auth_error", map[string]string{"message": "🛡️ Modul Anti-Raid este activ: conexiunile noi de pe IP-uri necunoscute sunt blocate temporar."})
+					continue
+				}
+			}
 			if existing := h.findClientByUsername(name); existing != nil && existing.id != c.id {
 				if existing.ip == c.ip {
 					// Reconectare după refresh de pe același dispozitiv/IP
@@ -4318,6 +5102,9 @@ func (h *Hub) readPump(c *Client) {
 				"activeTrivia":    h.activeTrivia,
 				"ignoredUsers":    h.getUserIgnoredList(c.username),
 				"myStatus":        h.getUserStatus(c.username),
+				"voiceEnabled":    h.voiceEnabled,
+				"antiRaidUntil":   h.antiRaidUntil,
+				"activeGiveaway":  h.activeGiveaway,
 			}
 			h.mu.RLock()
 			myMuteExp := h.mutedUntil[strings.ToLower(c.username)]
@@ -4333,6 +5120,7 @@ func (h *Hub) readPump(c *Client) {
 				payload["accessRequests"] = h.getAccessRequests()
 				payload["staffContacts"] = h.getStaffContacts()
 				payload["userReports"] = h.getUserReports()
+				payload["staffMacros"] = h.getStaffMacros()
 			}
 			if isAdminOrAbove(c.role) || h.canUserManageAdmins(c.username, c.role) {
 				payload["staffKeys"] = h.getStaffListSanitized(c.role == "founder")
@@ -4351,6 +5139,207 @@ func (h *Hub) readPump(c *Client) {
 				"room_id": c.roomID,
 				"text":    c.username + " a intrat în chatul Haimana Radio.",
 			})
+			_, _, _, isMyBday := h.computeMemberBadge(c.username)
+			if isMyBday {
+				todayKey := now.Format("2006-01-02")
+				var lastWish string
+				_ = h.db.QueryRow(`SELECT COALESCE(last_birthday_wish,'') FROM member_lifetime WHERE LOWER(username) = LOWER(?)`, c.username).Scan(&lastWish)
+				if lastWish != todayKey {
+					_, _ = h.db.Exec(`UPDATE member_lifetime SET last_birthday_wish = ? WHERE LOWER(username) = LOWER(?)`, todayKey, c.username)
+					h.broadcastToRoom(1, "system_notice", map[string]any{
+						"room_id": 1,
+						"text":    "🎂 LA MULȚI ANI, " + c.username + "! Echipa Haimana Radio și toată comunitatea îți urează sănătate, bucurii și muzică bună! 🎉",
+					})
+				}
+			}
+
+		case "mark_dedication_read":
+			if !isStaff(c.role) {
+				continue
+			}
+			var p struct {
+				ID int64 `json:"id"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			if p.ID <= 0 {
+				continue
+			}
+			var sender, song string
+			if err := h.db.QueryRow(`SELECT sender, song FROM dedications WHERE id = ?`, p.ID).Scan(&sender, &song); err == nil {
+				_, _ = h.db.Exec(`UPDATE dedications SET is_read = 1, read_by = ? WHERE id = ?`, c.username, p.ID)
+				h.broadcast("dedications_update", h.getDedications(60))
+				if tc := h.findClientByUsername(sender); tc != nil {
+					tc.sendEvent("dedication_read_alert", map[string]string{
+						"song":   song,
+						"readBy": c.username,
+					})
+				}
+			}
+
+		case "set_my_birthday":
+			if c.username == "" {
+				continue
+			}
+			var p struct {
+				Day   int `json:"day"`
+				Month int `json:"month"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			if p.Day < 0 || p.Day > 31 || p.Month < 0 || p.Month > 12 {
+				continue
+			}
+			_, _ = h.db.Exec(`
+				INSERT INTO user_profiles (username, status_text, updated_at, birth_day, birth_month)
+				VALUES (?, '', ?, ?, ?)
+				ON CONFLICT(username) DO UPDATE SET birth_day = excluded.birth_day, birth_month = excluded.birth_month, updated_at = excluded.updated_at
+			`, c.username, time.Now().UnixMilli(), p.Day, p.Month)
+			h.broadcastUsers()
+
+		case "toggle_reaction":
+			if c.username == "" {
+				continue
+			}
+			var p struct {
+				MessageID int64  `json:"messageId"`
+				Emoji     string `json:"emoji"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			if p.MessageID <= 0 || (p.Emoji != "❤️" && p.Emoji != "😂" && p.Emoji != "🔥" && p.Emoji != "👏") {
+				continue
+			}
+			var cnt int
+			_ = h.db.QueryRow(`SELECT COUNT(*) FROM message_reactions WHERE message_id = ? AND LOWER(username) = LOWER(?) AND emoji = ?`, p.MessageID, c.username, p.Emoji).Scan(&cnt)
+			if cnt > 0 {
+				_, _ = h.db.Exec(`DELETE FROM message_reactions WHERE message_id = ? AND LOWER(username) = LOWER(?) AND emoji = ?`, p.MessageID, c.username, p.Emoji)
+			} else {
+				_, _ = h.db.Exec(`INSERT OR IGNORE INTO message_reactions (message_id, username, emoji) VALUES (?, ?, ?)`, p.MessageID, c.username, p.Emoji)
+			}
+			var rmID int64
+			_ = h.db.QueryRow(`SELECT room_id FROM messages WHERE id = ?`, p.MessageID).Scan(&rmID)
+			if rmID <= 0 {
+				rmID = c.roomID
+			}
+			h.broadcastToRoom(rmID, "reactions_update", map[string]any{
+				"messageId": p.MessageID,
+				"reactions": h.getMessageReactions(p.MessageID),
+			})
+
+		case "start_giveaway":
+			if !isStaff(c.role) {
+				continue
+			}
+			var p struct {
+				Title string `json:"title"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			title := cleanText(p.Title)
+			if title == "" {
+				title = "Premiu Surpriză Haimana Radio"
+			}
+			gw := &ActiveGiveaway{Active: true, Title: title, CreatedBy: c.username, Participants: []string{}, CreatedAt: time.Now().UnixMilli()}
+			h.mu.Lock()
+			h.activeGiveaway = gw
+			h.mu.Unlock()
+			h.recordStaffAction(c.username, c.role, "start_giveaway", title, "Tombolă Live")
+			h.broadcast("giveaway_update", gw)
+			h.broadcastToRoom(1, "system_notice", map[string]any{"room_id": 1, "text": "🎁 TOMBOLĂ LIVE pornită de " + c.username + ": " + title + " — Apasă „🎟️ Participă” din banner!"})
+
+		case "join_giveaway":
+			if c.username == "" {
+				continue
+			}
+			h.mu.Lock()
+			gw := h.activeGiveaway
+			if gw != nil && gw.Active && gw.Winner == "" {
+				found := false
+				for _, u := range gw.Participants {
+					if strings.EqualFold(u, c.username) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					gw.Participants = append(gw.Participants, c.username)
+				}
+			}
+			h.mu.Unlock()
+			if gw != nil {
+				h.broadcast("giveaway_update", gw)
+			}
+
+		case "draw_giveaway":
+			if !isStaff(c.role) {
+				continue
+			}
+			h.mu.Lock()
+			gw := h.activeGiveaway
+			var winner string
+			if gw != nil && gw.Active && len(gw.Participants) > 0 {
+				winner = gw.Participants[rand.Intn(len(gw.Participants))]
+				gw.Winner = winner
+			}
+			h.mu.Unlock()
+			if winner == "" {
+				c.sendEvent("chat_error", map[string]string{"message": "Nu există participanți înscriși la tombolă."})
+				continue
+			}
+			h.broadcast("giveaway_update", gw)
+			h.broadcastToRoom(1, "system_notice", map[string]any{
+				"room_id": 1,
+				"text":    "🎉 CÂȘTIGĂTORUL TOMBOLEI („" + gw.Title + "”) este: 🏆 " + winner + "! Felicitări!",
+			})
+
+		case "close_giveaway":
+			if !isStaff(c.role) {
+				continue
+			}
+			h.mu.Lock()
+			h.activeGiveaway = nil
+			h.mu.Unlock()
+			h.broadcast("giveaway_update", nil)
+
+		case "add_macro":
+			if c.role != "founder" {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Fondatorul poate adăuga macro-uri Staff."})
+				continue
+			}
+			var p struct {
+				Command string `json:"command"`
+				Text    string `json:"text"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			cmd := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(p.Command), "/"))
+			txt := cleanText(p.Text)
+			if cmd == "" || txt == "" {
+				continue
+			}
+			_, _ = h.db.Exec(`INSERT OR REPLACE INTO staff_macros (command, text, created_by, created_at) VALUES (?, ?, ?, ?)`, cmd, txt, c.username, time.Now().UnixMilli())
+			h.broadcastToStaff("macros_update", h.getStaffMacros())
+
+		case "delete_macro":
+			if c.role != "founder" {
+				continue
+			}
+			var p struct {
+				ID int64 `json:"id"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			_, _ = h.db.Exec(`DELETE FROM staff_macros WHERE id = ?`, p.ID)
+			h.broadcastToStaff("macros_update", h.getStaffMacros())
+
+		case "use_macro":
+			if !isStaff(c.role) {
+				continue
+			}
+			var p struct {
+				Command string `json:"command"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			cmd := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(p.Command), "/"))
+			var mTxt string
+			if err := h.db.QueryRow(`SELECT text FROM staff_macros WHERE LOWER(command) = LOWER(?)`, cmd).Scan(&mTxt); err == nil && mTxt != "" {
+				h.broadcastToRoom(c.roomID, "system_notice", map[string]any{"room_id": c.roomID, "text": "📢 [" + c.username + "] " + mTxt})
+			}
 
 		case "vote_song":
 			if c.username == "" {
@@ -4573,6 +5562,28 @@ func (h *Hub) readPump(c *Client) {
 					notice = "🔒 Camera a fost pusă în mod Lockdown (doar Staff-ul poate scrie) de " + c.username + "."
 				}
 				h.broadcastToRoom(c.roomID, "system_notice", map[string]any{"room_id": c.roomID, "text": notice})
+			case "voice":
+				h.mu.Lock()
+				h.voiceEnabled = p.Enabled
+				h.mu.Unlock()
+				_, _ = h.db.Exec(`INSERT INTO settings (key, value) VALUES ('voice_enabled', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, v)
+				h.recordStaffAction(c.username, c.role, "toggle_voice", v, "Mesaje Vocale")
+				h.broadcast("voice_enabled_update", map[string]bool{"voiceEnabled": p.Enabled})
+			case "anti_raid":
+				var until int64
+				if p.Enabled {
+					until = time.Now().Add(15 * time.Minute).UnixMilli()
+				}
+				h.mu.Lock()
+				h.antiRaidUntil = until
+				h.mu.Unlock()
+				h.recordStaffAction(c.username, c.role, "toggle_anti_raid", v, "Anti-Raid 15 min")
+				h.broadcast("anti_raid_update", map[string]int64{"antiRaidUntil": until})
+				notice := "🛡️ Modul Anti-Raid a fost dezactivat de " + c.username + "."
+				if p.Enabled {
+					notice = "🛡️ Modul Anti-Raid a fost ACTIVAT (15 min) de " + c.username + " — IP-urile noi necunoscute sunt blocate temporar."
+				}
+				h.broadcastToRoom(c.roomID, "system_notice", map[string]any{"room_id": c.roomID, "text": notice})
 			}
 
 		case "start_trivia":
@@ -4638,7 +5649,11 @@ func (h *Hub) readPump(c *Client) {
 			}
 			_ = json.Unmarshal(ev.Data, &p)
 			st := cleanText(p.Status)
-			_, _ = h.db.Exec(`INSERT OR REPLACE INTO user_profiles (username, status_text, updated_at) VALUES (?, ?, ?)`, c.username, st, time.Now().UnixMilli())
+			_, _ = h.db.Exec(`
+				INSERT INTO user_profiles (username, status_text, updated_at)
+				VALUES (?, ?, ?)
+				ON CONFLICT(username) DO UPDATE SET status_text = excluded.status_text, updated_at = excluded.updated_at
+			`, c.username, st, time.Now().UnixMilli())
 			c.sendEvent("my_status_update", map[string]string{"status": st})
 
 		case "get_user_profile":
@@ -4663,16 +5678,31 @@ func (h *Hub) readPump(c *Client) {
 				online = true
 			}
 			winners := h.getPriorityWinnersMap()
+			tenure, actBadge, actScore, isBday := h.computeMemberBadge(target)
+			var bDay, bMonth int
+			_ = h.db.QueryRow(`SELECT COALESCE(birth_day,0), COALESCE(birth_month,0) FROM user_profiles WHERE LOWER(username) = LOWER(?)`, target).Scan(&bDay, &bMonth)
+			var totSec, totMsg, totDed, totTriv int64
+			_ = h.db.QueryRow(`SELECT COALESCE(total_online_seconds,0), COALESCE(total_messages,0), COALESCE(total_dedications,0), COALESCE(trivia_wins,0) FROM member_lifetime WHERE LOWER(username) = LOWER(?)`, target).Scan(&totSec, &totMsg, &totDed, &totTriv)
 			c.sendEvent("user_profile_data", map[string]any{
-				"username": target,
-				"role":     role,
-				"online":   online,
-				"status":   h.getUserStatus(target),
-				"timeStr":  formatDurationShort(sec),
-				"messages": mCnt,
-				"requests": rCnt,
-				"topRank":  winners[strings.ToLower(target)],
-				"ignored":  h.isIgnoredBy(c.username, target),
+				"username":      target,
+				"role":          role,
+				"online":        online,
+				"status":        h.getUserStatus(target),
+				"timeStr":       formatDurationShort(sec),
+				"messages":      mCnt,
+				"requests":      rCnt,
+				"topRank":       winners[strings.ToLower(target)],
+				"ignored":       h.isIgnoredBy(c.username, target),
+				"tenure":        tenure,
+				"activityBadge": actBadge,
+				"activityScore": actScore,
+				"isBirthday":    isBday,
+				"birthDay":      bDay,
+				"birthMonth":    bMonth,
+				"totalTimeStr":  formatDurationShort(totSec),
+				"totalMessages": totMsg,
+				"triviaWins":    totTriv,
+				"achievements":  h.computeMemberAchievements(target),
 			})
 
 		case "toggle_ignore":
@@ -5813,22 +6843,27 @@ func (h *Hub) readPump(c *Client) {
 			msgID, _ := res.LastInsertId()
 
 			h.addWeeklyStat(c.username, 0, 1, 0)
+			mTenure, mBadge, _, mBday := h.computeMemberBadge(c.username)
 			msgObj := ChatMessage{
-				ID:         msgID,
-				RoomID:     c.roomID,
-				Username:   c.username,
-				Role:       c.role,
-				Text:       txt,
-				ReplyToID:  p.ReplyToID,
-				ReplyUser:  replyUser,
-				ReplyText:  replyText,
-				HasBadWord: hasBad,
-				BadWords:   badJoined,
-				CreatedAt:  nowMs,
-				Deleted:    0,
+				ID:              msgID,
+				RoomID:          c.roomID,
+				Username:        c.username,
+				Role:            c.role,
+				Text:            txt,
+				ReplyToID:       p.ReplyToID,
+				ReplyUser:       replyUser,
+				ReplyText:       replyText,
+				HasBadWord:      hasBad,
+				BadWords:        badJoined,
+				CreatedAt:       nowMs,
+				Deleted:         0,
 				TopRank:         myTopRank,
 				TopLabel:        topRankBadgeLabel(myTopRank),
 				CanManageAdmins: h.canUserManageAdmins(c.username, c.role) && c.role != "founder",
+				MemberTenure:    mTenure,
+				ActivityBadge:   mBadge,
+				IsBirthday:      mBday,
+				Achievements:    h.computeMemberAchievements(c.username),
 			}
 
 			h.broadcastToRoom(c.roomID, "message", msgObj)
@@ -5848,6 +6883,7 @@ func (h *Hub) readPump(c *Client) {
 					bonusMsg = 5
 				}
 				h.addWeeklyStat(c.username, 0, bonusMsg, 1)
+				_, _ = h.db.Exec(`UPDATE member_lifetime SET trivia_wins = trivia_wins + 1 WHERE LOWER(username) = LOWER(?)`, c.username)
 				h.broadcast("trivia_update", nil)
 				h.broadcastToRoom(c.roomID, "system_notice", map[string]any{
 					"room_id": c.roomID,
@@ -5998,6 +7034,11 @@ func (h *Hub) handleCommand(c *Client, raw string) {
 	case "clear":
 		h.executeAction(c, "clear", "", "", "", 0, "", 0)
 	default:
+		var mTxt string
+		if err := h.db.QueryRow(`SELECT text FROM staff_macros WHERE LOWER(command) = LOWER(?)`, cmd).Scan(&mTxt); err == nil && mTxt != "" {
+			h.broadcastToRoom(c.roomID, "system_notice", map[string]any{"room_id": c.roomID, "text": "📢 [" + c.username + "] " + mTxt})
+			return
+		}
 		c.sendEvent("chat_error", map[string]string{"message": "Comandă necunoscută: /" + cmd})
 	}
 }
@@ -6391,6 +7432,19 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
 .tag-quick-btn:hover{background:#39ff14;color:#052e00}
 .long-press-target{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;cursor:pointer}
 .long-press-target.pressing{outline:2px solid #39ff14;border-radius:6px;background:rgba(57,255,20,0.12)!important}
+body.theme-blue{--a:#339af0;--bg:#07101e;--p:rgba(12,24,44,0.92);--p2:rgba(20,38,66,0.95)}
+body.theme-green{--a:#20c997;--bg:#051410;--p:rgba(10,30,24,0.92);--p2:rgba(16,46,37,0.95)}
+body.theme-light{--bg:#edf1f7;--p:rgba(255,255,255,0.94);--p2:rgba(238,243,249,0.96);--t:#151a24;--m:#525f75;--b:rgba(0,0,0,0.13)}
+body.theme-light .bg-overlay{background:linear-gradient(180deg, rgba(240,244,250,0.82) 0%, rgba(230,236,245,0.92) 100%)}
+body.theme-light .modal-card,body.theme-light .picker-pop,body.theme-light .mob-menu-pop{background:#f7f9fc;color:#151a24}
+.tenure-pill{font-size:.63rem;padding:1px 6px;border-radius:999px;background:rgba(255,255,255,0.09);color:#b8c7dc;border:1px solid rgba(255,255,255,0.16);margin-left:3px;white-space:nowrap}
+.act-pill{font-size:.63rem;padding:1px 6px;border-radius:999px;background:rgba(255,146,43,0.18);color:#ffd8a8;border:1px solid rgba(255,146,43,0.4);margin-left:3px;font-weight:700;white-space:nowrap}
+.ach-pill{font-size:.62rem;padding:1px 6px;border-radius:999px;background:rgba(151,117,250,0.2);color:#e5dbff;border:1px solid rgba(151,117,250,0.45);margin-left:3px;font-weight:700;white-space:nowrap}
+.react-bar{display:flex;gap:4px;margin-top:5px;flex-wrap:wrap}
+.react-btn{background:rgba(255,255,255,0.06);color:var(--t);border:1px solid var(--b);padding:1px 6px;border-radius:999px;font-size:.7rem;cursor:pointer}
+.react-btn:hover{border-color:var(--a)}
+.react-btn.has{background:rgba(255,85,0,0.2);border-color:rgba(255,85,0,0.55)}
+.rec-active{background:#e03131!important;color:#fff!important;animation:pulseBad .7s infinite alternate}
 
 </style>
 </head>
@@ -6448,6 +7502,8 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
         <button id="openAuditPageBtn" class="btn-p hidden desk-menu-btn" type="button">📊 Jurnal Staff (6 luni)</button>
         <button id="openMultiIPBtn" class="btn-p hidden desk-menu-btn" type="button">🌐 Multi-IP</button>
         <button id="openFounderIPBtn" class="btn-w hidden desk-menu-btn" type="button">👑 Monitor IP</button>
+        <button id="openTrafficBtn" class="btn-p hidden desk-menu-btn" type="button">📈 Trafic & Ore</button>
+        <select id="themeSelect" title="Temă culori" style="width:auto;padding:3px 6px;font-size:.72rem"><option value="default">🔥 Haimana</option><option value="blue">🌌 Albastru</option><option value="green">💚 Neon</option><option value="light">☀️ Luminos</option></select>
         <button id="bUsers" class="btn-g" type="button">👥 Online</button>
         <button id="bStaff" class="btn-g hidden" type="button">⚙️ Staff</button>
         <input id="avatarFileInput" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" />
@@ -6479,6 +7535,7 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
       <button id="mBtnAudit" class="btn-p hidden" type="button">📊 Jurnal Staff (6 luni)</button>
       <button id="mBtnMultiIP" class="btn-p hidden" type="button">🌐 Utilizatori Multi-IP</button>
       <button id="mBtnFounderIP" class="btn-w hidden" type="button">👑 Monitor Schimbări IP (Fondator)</button>
+      <button id="mBtnTraffic" class="btn-p hidden" type="button">📈 Statistici Trafic & Ore</button>
       <a href="http://haimanaradio.go.ro/" target="_blank" rel="noopener" class="btn-g" style="text-decoration:none;padding:9px 11px;border-radius:8px;font-size:.84rem;font-weight:600">🌐 Sait Haimana Radio</a>
       <button id="mBtnAvatar" class="btn-g" type="button">🖼️ Poză Profil (Avatar)</button>
       <button id="mBtnLogout" class="btn-d" type="button">🚪 Ieși din chat</button>
@@ -6514,6 +7571,8 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
       <button id="stopTriviaBtn" class="btn-d btn-xs hidden" type="button">✕ Închide Trivia</button>
     </div>
     <div id="pollBanner" class="pinbar hidden" style="background:rgba(32,201,151,0.16);border-color:rgba(32,201,151,0.5);color:#c3fae8"></div>
+    <div id="giveawayBanner" class="pinbar hidden" style="background:rgba(255,212,59,0.18);border-color:rgba(255,212,59,0.55);color:#fff3bf"></div>
+    <div id="antiRaidBanner" class="pinbar hidden" style="background:rgba(224,49,49,0.28);border-color:rgba(224,49,49,0.65);color:#ffd8d8">🛡️ <strong>MOD ANTI-RAID ACTIV:</strong> IP-urile noi necunoscute sunt blocate temporar.</div>
 
     <div class="body">
       <aside id="roomsCol" class="rooms-col">
@@ -6590,6 +7649,7 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
         </div>
 
         <form id="msgForm" class="form" action="javascript:void(0)">
+          <button id="voiceRecBtn" class="btn-g" type="button" title="Înregistrează mesaj vocal (max 15s)">🎙️</button>
           <input id="mInput" type="text" maxlength="500" enterkeyhint="send" placeholder="Scrie un mesaj (@nume)..." autocomplete="off" />
           <button id="sendMsgBtn" class="btn-p" type="submit">Trimite</button>
         </form>
@@ -6654,6 +7714,14 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
           <button id="toggleLockdownBtn" class="btn-g btn-xs" style="flex:1" type="button">🔒 Lockdown: OFF</button>
           <button id="openPollCreatorBtn" class="btn-ok btn-xs" style="flex:1" type="button">📊 Sondaj Live</button>
           <button id="openTriviaCreatorBtn" class="btn-p btn-xs" style="flex:1" type="button">🎯 Trivia</button>
+        </div>
+        <div class="row" style="flex-wrap:wrap">
+          <button id="toggleVoiceBtn" class="btn-ok btn-xs" style="flex:1" type="button">🎙️ Voce: ON</button>
+          <button id="toggleAntiRaidBtn" class="btn-g btn-xs" style="flex:1" type="button">🛡️ Anti-Raid: OFF</button>
+        </div>
+        <div class="row" style="flex-wrap:wrap">
+          <button id="openGiveawayCreatorBtn" class="btn-w btn-xs" style="flex:1" type="button">🎁 Tombolă Live</button>
+          <button id="openMacrosModalBtn" class="btn-g btn-xs" style="flex:1" type="button">📋 Macro-uri Staff</button>
         </div>
         <div id="founderToolsRow" class="row hidden" style="flex-wrap:wrap">
           <button id="openBotsModalBtn" class="btn-w btn-xs" style="flex:1" type="button">🤖 Boți Radio (Auto)</button>
@@ -6795,6 +7863,170 @@ let ignoredUsers = [];
 let myStatusText = '';
 let activePMUser = '';
 let pmMessagesMap = {};
+let voiceEnabled = true;
+let antiRaidUntil = 0;
+let activeGiveaway = null;
+let staffMacros = [];
+
+const themeSelect = document.getElementById('themeSelect');
+function applyTheme(t){
+  document.body.classList.remove('theme-blue', 'theme-green', 'theme-light');
+  if(t === 'blue') document.body.classList.add('theme-blue');
+  else if(t === 'green') document.body.classList.add('theme-green');
+  else if(t === 'light') document.body.classList.add('theme-light');
+  if(themeSelect) themeSelect.value = t || 'default';
+}
+applyTheme(localStorage.getItem('haimana_theme') || 'default');
+if(themeSelect){
+  themeSelect.onchange = () => {
+    localStorage.setItem('haimana_theme', themeSelect.value);
+    applyTheme(themeSelect.value);
+  };
+}
+
+function syncExtraStaffButtons(){
+  const vb = document.getElementById('toggleVoiceBtn');
+  const vRec = document.getElementById('voiceRecBtn');
+  const ar = document.getElementById('toggleAntiRaidBtn');
+  const arb = document.getElementById('antiRaidBanner');
+  const isAR = antiRaidUntil > Date.now();
+  if(vb){ vb.textContent = '🎙️ Voce: ' + (voiceEnabled ? 'ON' : 'OFF'); vb.className = (voiceEnabled ? 'btn-ok' : 'btn-g') + ' btn-xs'; }
+  if(vRec){ vRec.classList.toggle('hidden', !voiceEnabled); }
+  if(ar){ ar.textContent = '🛡️ Anti-Raid: ' + (isAR ? 'ON' : 'OFF'); ar.className = (isAR ? 'btn-d' : 'btn-g') + ' btn-xs'; }
+  if(arb){ arb.classList.toggle('hidden', !isAR); }
+}
+setInterval(syncExtraStaffButtons, 5000);
+
+function renderGiveawayBanner(){
+  const b = document.getElementById('giveawayBanner');
+  if(!b) return;
+  if(!activeGiveaway || !activeGiveaway.active){
+    b.classList.add('hidden');
+    return;
+  }
+  b.classList.remove('hidden');
+  b.innerHTML = '';
+  const row = document.createElement('div');
+  row.style.display = 'flex'; row.style.justifyContent = 'space-between'; row.style.alignItems = 'center'; row.style.gap = '8px'; row.style.flexWrap = 'wrap';
+  const cnt = (activeGiveaway.participants || []).length;
+  const info = document.createElement('span');
+  if(activeGiveaway.winner){
+    info.innerHTML = '🎉 <strong>TOMBOLĂ („' + escapeHtml(activeGiveaway.title) + '”) — CÂȘTIGĂTOR: 🏆 ' + escapeHtml(activeGiveaway.winner) + '</strong> (' + cnt + ' participanți)';
+  } else {
+    info.innerHTML = '🎁 <strong>TOMBOLĂ LIVE:</strong> ' + escapeHtml(activeGiveaway.title) + ' <span class="hint">(' + cnt + ' înscriși)</span>';
+  }
+  const btns = document.createElement('div'); btns.style.display='flex'; btns.style.gap='5px'; btns.style.flexWrap='wrap';
+  if(!activeGiveaway.winner){
+    const jb = document.createElement('button'); jb.type='button'; jb.className='btn-ok btn-xs'; jb.textContent='🎟️ Participă (' + cnt + ')';
+    jb.onclick = () => send('join_giveaway', {});
+    btns.appendChild(jb);
+  }
+  if(canMod()){
+    if(!activeGiveaway.winner){
+      const db = document.createElement('button'); db.type='button'; db.className='btn-p btn-xs'; db.textContent='🎲 Extrage Câștigător';
+      db.onclick = () => send('draw_giveaway', {});
+      btns.appendChild(db);
+    }
+    const cb = document.createElement('button'); cb.type='button'; cb.className='btn-d btn-xs'; cb.textContent='✕ Închide';
+    cb.onclick = () => send('close_giveaway', {});
+    btns.appendChild(cb);
+  }
+  row.append(info, btns);
+  b.appendChild(row);
+}
+
+function openMacrosModal(){
+  openModal('📋 Comenzi Rapide / Macro-uri Staff', (container) => {
+    container.id = 'macrosModalBody';
+    renderMacrosContent(container);
+  });
+}
+
+function renderMacrosContent(container){
+  container.innerHTML = '<div class="hint">Apasă „📢 Trimite” sau scrie comanda direct în chat (ex: <code>/reguli</code>).</div>';
+  if(isFounder()){
+    const form = document.createElement('div');
+    form.className = 'card-item';
+    form.innerHTML = '<div class="row" style="flex-wrap:wrap">'
+      + '<input id="macCmdInp" type="text" maxlength="20" placeholder="Comandă (ex: reguli)" style="width:140px" />'
+      + '<input id="macTxtInp" type="text" maxlength="300" placeholder="Textul trimis în chat..." style="flex:1;min-width:180px" />'
+      + '<button id="macAddBtn" class="btn-ok btn-xs" type="button">➕ Salvează</button></div>';
+    form.querySelector('#macAddBtn').onclick = () => {
+      const cmd = form.querySelector('#macCmdInp').value.trim();
+      const text = form.querySelector('#macTxtInp').value.trim();
+      if(!cmd || !text) return;
+      send('add_macro', {command: cmd, text});
+      form.querySelector('#macCmdInp').value = '';
+      form.querySelector('#macTxtInp').value = '';
+    };
+    container.appendChild(form);
+  }
+  (staffMacros || []).forEach(m => {
+    const card = document.createElement('div');
+    card.className = 'card-item';
+    card.style.display='flex'; card.style.justifyContent='space-between'; card.style.alignItems='center'; card.style.gap='8px'; card.style.flexWrap='wrap';
+    card.innerHTML = '<div><code>/' + escapeHtml(m.command) + '</code> — ' + escapeHtml(m.text) + '</div>';
+    const act = document.createElement('div'); act.style.display='flex'; act.style.gap='4px';
+    const ub = document.createElement('button'); ub.type='button'; ub.className='btn-p btn-xs'; ub.textContent='📢 Trimite';
+    ub.onclick = () => { send('use_macro', {command: m.command}); modalBackdrop.classList.add('hidden'); };
+    act.appendChild(ub);
+    if(isFounder()){
+      const db = document.createElement('button'); db.type='button'; db.className='btn-d btn-xs'; db.textContent='🗑️';
+      db.onclick = () => send('delete_macro', {id: m.id});
+      act.appendChild(db);
+    }
+    card.appendChild(act);
+    container.appendChild(card);
+  });
+}
+
+let mediaRec = null;
+let recChunks = [];
+let recTimer = null;
+const voiceRecBtn = document.getElementById('voiceRecBtn');
+if(voiceRecBtn){
+  voiceRecBtn.onclick = async () => {
+    if(!voiceEnabled){ showAlert('Mesajele vocale sunt dezactivate.'); return; }
+    if(mediaRec && mediaRec.state === 'recording'){
+      mediaRec.stop();
+      return;
+    }
+    if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+      showAlert('Browserul tău nu suportă înregistrare vocală (necesită HTTPS sau localhost).');
+      return;
+    }
+    try{
+      const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+      recChunks = [];
+      mediaRec = new MediaRecorder(stream);
+      mediaRec.ondataavailable = (e) => { if(e.data && e.data.size > 0) recChunks.push(e.data); };
+      mediaRec.onstop = async () => {
+        clearTimeout(recTimer);
+        voiceRecBtn.classList.remove('rec-active');
+        voiceRecBtn.textContent = '🎙️';
+        stream.getTracks().forEach(t => t.stop());
+        const blob = new Blob(recChunks, {type: 'audio/webm'});
+        if(blob.size < 200) return;
+        const fd = new FormData();
+        fd.append('voice', blob, 'voice.webm');
+        const resp = await fetch('/api/voice/upload', {
+          method: 'POST',
+          headers: {'X-Sender': me ? me.username : '', 'X-Room-Id': String(currentRoomId)},
+          body: fd
+        });
+        const res = await resp.json();
+        if(!res.ok) showAlert(res.error || 'Nu s-a putut trimite mesajul vocal.');
+      };
+      mediaRec.start();
+      voiceRecBtn.classList.add('rec-active');
+      voiceRecBtn.textContent = '⏹️';
+      showAlert('🎙️ Înregistrare pornită (max 15s). Apasă ⏹️ pentru a trimite.');
+      recTimer = setTimeout(() => { if(mediaRec && mediaRec.state === 'recording') mediaRec.stop(); }, 15000);
+    } catch(_){
+      showAlert('Nu am putut accesa microfonul.');
+    }
+  };
+}
 
 function syncFilterButtons(){
   const al = document.getElementById('toggleAntiLinkBtn');
@@ -6868,9 +8100,22 @@ function renderPollBanner(){
 }
 
 function openTopSongsModal(){
-  openModal('🔥 Top Piese Apreciate — Săptămâna Curentă', (container) => {
+  openModal('🔥 Top Piese Votate de Ascultători — Săptămâna Curentă', (container) => {
+    const bar = document.createElement('div');
+    bar.className = 'row'; bar.style.flexWrap = 'wrap';
+    bar.innerHTML = '<button id="tsOpenWinBtn" class="btn-p btn-xs" type="button">🪟 Deschide Fereastră Separată (Nume Ascultători)</button>'
+      + '<a href="/api/music-prefs/csv?kind=voted" class="btn-ok btn-xs" style="text-decoration:none">📥 Export CSV</a>'
+      + '<button id="tsSaveNowBtn" class="btn-w btn-xs" type="button">💾 Salvează acum în dosar</button>';
+    bar.querySelector('#tsOpenWinBtn').onclick = () => window.open('/voted-songs', '_blank');
+    bar.querySelector('#tsSaveNowBtn').onclick = async () => {
+      const r = await fetch('/api/music-prefs/export-now', {method:'POST'});
+      const j = await r.json();
+      showAlert(j.ok ? ('💾 Salvat în dosarul „melodii votate si preferinte”!') : (j.error || 'Eroare'));
+    };
+    container.appendChild(bar);
     if(!topSongsList || topSongsList.length === 0){
-      container.innerHTML = '<div class="hint">Încă nu sunt voturi pe piese în această săptămână. Folosește butoanele 👍 / 👎 din bara de sus!</div>';
+      const p = document.createElement('div'); p.className='hint'; p.textContent='Încă nu sunt voturi pe piese în această săptămână. Folosește butoanele 👍 / 👎 din bara de sus!';
+      container.appendChild(p);
       return;
     }
     const tbl = document.createElement('table');
@@ -7004,7 +8249,10 @@ function renderUserProfileContent(p){
     + '<img src="' + avatarUrl(p.username) + '" onerror="this.style.display=\'none\'" style="width:64px;height:64px;border-radius:50%;object-fit:cover;border:2px solid var(--a)" />'
     + '<div><div style="font-size:1.1rem;font-weight:800">' + escapeHtml(p.username) + ' <span class="badge r-' + p.role + '">' + rLabel(p.role) + '</span> ' + (p.online ? '<span class="ws-pill">🟢 Online</span>' : '<span class="ws-pill off">⚫ Offline</span>') + '</div>'
     + (p.topRank ? '<div style="margin-top:4px">' + topBadgeHtml(p.topRank, '') + '</div>' : '')
-    + '<div class="hint" style="margin-top:4px">⏱️ Timp săptămâna asta: <strong>' + escapeHtml(p.timeStr) + '</strong> • 💬 Mesaje: <strong>' + p.messages + '</strong> • 🎵 Dedicații: <strong>' + p.requests + '</strong></div>'
+    + '<div style="margin-top:4px">' + (p.tenure ? '<span class="tenure-pill">📅 Vechime: ' + escapeHtml(p.tenure) + '</span> ' : '') + (p.activityBadge ? '<span class="act-pill">' + escapeHtml(p.activityBadge) + ' (' + (p.activityScore || 0) + ' pct)</span> ' : '') + (p.isBirthday ? '<span class="badge r-founder">🎂 Azi e ziua mea!</span>' : '') + '</div>'
+    + '<div class="hint" style="margin-top:4px">⏱️ Săptămâna asta: <strong>' + escapeHtml(p.timeStr) + '</strong> • 💬 Mesaje: <strong>' + p.messages + '</strong> • 🎵 Dedicații: <strong>' + p.requests + '</strong></div>'
+    + '<div class="hint">🏆 Total pe chat: <strong>' + escapeHtml(p.totalTimeStr || '0s') + '</strong> • 💬 Total mesaje: <strong>' + (p.totalMessages || 0) + '</strong> • 🎯 Trivia câștigate: <strong>' + (p.triviaWins || 0) + '</strong></div>'
+    + ((Array.isArray(p.achievements) && p.achievements.length > 0) ? ('<div style="margin-top:5px;display:flex;flex-wrap:wrap;gap:4px">' + p.achievements.map(ac => '<span class="ach-pill">' + escapeHtml(ac) + '</span>').join('') + '</div>') : '')
     + '</div></div>'
     + '<div class="card-item">💬 <strong>Status personal:</strong> ' + (p.status ? escapeHtml(p.status) : '<span class="hint">Nesetat</span>') + '</div>';
 
@@ -7019,6 +8267,18 @@ function renderUserProfileContent(p){
       setTimeout(() => send('get_user_profile', {username: p.username}), 200);
     };
     c.appendChild(stRow);
+    const bdRow = document.createElement('div');
+    bdRow.className = 'row';
+    bdRow.innerHTML = '<span style="font-size:.78rem">🎂 Ziua ta (opțional):</span>'
+      + '<input id="myBdDay" type="number" min="1" max="31" value="' + (p.birthDay || '') + '" placeholder="Zi" style="width:65px" />'
+      + '<input id="myBdMon" type="number" min="1" max="12" value="' + (p.birthMonth || '') + '" placeholder="Lună" style="width:70px" />'
+      + '<button id="myBdBtn" class="btn-p btn-xs" type="button">Salvează 🎂</button>';
+    bdRow.querySelector('#myBdBtn').onclick = () => {
+      send('set_my_birthday', {day: Number(bdRow.querySelector('#myBdDay').value) || 0, month: Number(bdRow.querySelector('#myBdMon').value) || 0});
+      showAlert('🎂 Data zilei de naștere a fost salvată!');
+      setTimeout(() => send('get_user_profile', {username: p.username}), 200);
+    };
+    c.appendChild(bdRow);
   } else {
     const actRow = document.createElement('div');
     actRow.className = 'row'; actRow.style.flexWrap = 'wrap';
@@ -8020,6 +9280,37 @@ function renderMsg(m, isLive){
     tp.textContent = m.top_label || ('TOP ' + m.top_rank);
     l.appendChild(tp);
   }
+  if(m.member_tenure){
+    const ten = document.createElement('span');
+    ten.className = 'tenure-pill';
+    ten.textContent = '📅 ' + m.member_tenure;
+    ten.title = 'Vechime pe chat';
+    l.appendChild(ten);
+  }
+  if(m.activity_badge){
+    const ab = document.createElement('span');
+    ab.className = 'act-pill';
+    ab.textContent = m.activity_badge;
+    ab.title = 'Insignă actualizată săptămânal în funcție de activitate și prezență';
+    l.appendChild(ab);
+  }
+  if(m.is_birthday){
+    const bd = document.createElement('span');
+    bd.className = 'badge r-founder';
+    bd.style.marginLeft = '4px';
+    bd.textContent = '🎂';
+    bd.title = 'La Mulți Ani!';
+    l.appendChild(bd);
+  }
+  if(Array.isArray(m.achievements) && m.achievements.length > 0){
+    m.achievements.slice(0, 2).forEach(ac => {
+      const sp = document.createElement('span');
+      sp.className = 'ach-pill';
+      sp.textContent = ac;
+      sp.title = 'Insignă de fidelitate (Achievement)';
+      l.appendChild(sp);
+    });
+  }
   if(canMod() && m.has_bad_word){
     const bwTag = document.createElement('span');
     bwTag.className = 'badge r-admin';
@@ -8082,7 +9373,34 @@ function renderMsg(m, isLive){
     body.innerHTML = formatMessageHtml(m.text);
   }
   d.append(h, body);
+  if(!m.deleted && m.voice_file){
+    const au = document.createElement('audio');
+    au.controls = true;
+    au.preload = 'none';
+    au.src = '/api/voice/file?f=' + encodeURIComponent(m.voice_file);
+    au.style.height = '30px'; au.style.maxWidth = '260px'; au.style.marginTop = '4px';
+    d.appendChild(au);
+  }
+  if(!m.deleted){
+    const rb = document.createElement('div');
+    rb.className = 'react-bar';
+    renderReactionsInto(rb, m.id, m.reactions || {});
+    d.appendChild(rb);
+  }
   return d;
+}
+
+function renderReactionsInto(barEl, msgId, reactionsObj){
+  barEl.innerHTML = '';
+  ['❤️','😂','🔥','👏'].forEach(em => {
+    const cnt = (reactionsObj && reactionsObj[em]) ? reactionsObj[em] : 0;
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'react-btn' + (cnt > 0 ? ' has' : '');
+    b.textContent = em + (cnt > 0 ? ' ' + cnt : '');
+    b.onclick = () => send('toggle_reaction', {messageId: msgId, emoji: em});
+    barEl.appendChild(b);
+  });
 }
 
 document.getElementById('cancelReplyBtn').onclick = () => {
@@ -8224,6 +9542,7 @@ function syncMobileMenuVisibility(){
   document.getElementById('mBtnAudit').classList.toggle('hidden', !(isAdmin()));
   document.getElementById('mBtnMultiIP').classList.toggle('hidden', !(isAdmin()));
   document.getElementById('mBtnFounderIP').classList.toggle('hidden', !(isFounder()));
+  document.getElementById('mBtnTraffic').classList.toggle('hidden', !(isAdmin()));
 }
 
 document.getElementById('mBtnLeaderboard').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openLeaderboardBtn').click(); };
@@ -8291,6 +9610,24 @@ document.getElementById('openFounderIPBtn').onclick = () => {
 };
 document.getElementById('mBtnMultiIP').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openMultiIPBtn').click(); };
 document.getElementById('mBtnFounderIP').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openFounderIPBtn').click(); };
+document.getElementById('openTrafficBtn').onclick = () => {
+  try { sessionStorage.setItem('haimana_audit_secret', lastSecretUsed || ''); } catch(_){}
+  window.open('/traffic-stats', '_blank');
+};
+document.getElementById('mBtnTraffic').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openTrafficBtn').click(); };
+document.getElementById('toggleVoiceBtn').onclick = () => send('toggle_filter', {kind: 'voice', enabled: !voiceEnabled});
+document.getElementById('toggleAntiRaidBtn').onclick = () => send('toggle_filter', {kind: 'anti_raid', enabled: !(antiRaidUntil > Date.now())});
+document.getElementById('openMacrosModalBtn').onclick = openMacrosModal;
+document.getElementById('openGiveawayCreatorBtn').onclick = () => {
+  openModal('🎁 Pornește Tombolă Live (Staff)', (container) => {
+    container.innerHTML = '<label>Premiul / Titlul tombolei<input id="gwTitleInp" type="text" maxlength="140" placeholder="Ex: Dedicație VIP + 100 pct în clasament" /></label>'
+      + '<button id="gwStartBtn" class="btn-w" type="button">🎁 Lansează Tombola Live</button>';
+    container.querySelector('#gwStartBtn').onclick = () => {
+      send('start_giveaway', {title: container.querySelector('#gwTitleInp').value.trim()});
+      modalBackdrop.classList.add('hidden');
+    };
+  });
+};
 document.getElementById('mBtnLogout').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('logoutBtn').click(); };
 
 bUsers.onclick = () => {
@@ -9138,7 +10475,15 @@ document.getElementById('openDedicationsBtn').onclick = () => {
         + '<strong>🎧 ' + escapeHtml(d.song) + '</strong>'
         + (d.recipient ? ' — pentru <strong>' + escapeHtml(d.recipient) + '</strong>' : '')
         + ' <span class="m-time">(' + escapeHtml(d.sender) + ' • ' + fTime(d.created_at) + ')</span>'
+        + (d.is_read ? ' <span class="ws-pill">✅ Difuzată / Citită' + (d.read_by ? ' de ' + escapeHtml(d.read_by) : '') + '</span>' : '')
         + (d.note ? '<div class="hint">' + escapeHtml(d.note) + '</div>' : '');
+      if(canMod() && !d.is_read){
+        const rb = document.createElement('button');
+        rb.type = 'button'; rb.className = 'btn-ok btn-xs'; rb.style.marginTop = '4px';
+        rb.textContent = '✅ Marchează Citită / Difuzată';
+        rb.onclick = () => { send('mark_dedication_read', {id: d.id}); setTimeout(() => document.getElementById('openDedicationsBtn').click(), 250); };
+        item.appendChild(rb);
+      }
       list.appendChild(item);
     });
     container.appendChild(list);
@@ -9147,9 +10492,22 @@ document.getElementById('openDedicationsBtn').onclick = () => {
 
 document.getElementById('openPrefsBtn').onclick = () => {
   send('refresh_admin_data', {});
-  openModal('⭐ Preferințe Ascultători (Admin)', (container) => {
+  openModal('⭐ Preferințe & Piese Cerute de Ascultători', (container) => {
+    const bar = document.createElement('div');
+    bar.className = 'row'; bar.style.flexWrap = 'wrap';
+    bar.innerHTML = '<button id="prOpenWinBtn" class="btn-p btn-xs" type="button">🪟 Deschide Fereastră Separată (Preferințe & Cereri)</button>'
+      + '<a href="/api/music-prefs/csv?kind=prefs" class="btn-ok btn-xs" style="text-decoration:none">📥 Export CSV</a>'
+      + '<button id="prSaveNowBtn" class="btn-w btn-xs" type="button">💾 Salvează acum în dosar</button>';
+    bar.querySelector('#prOpenWinBtn').onclick = () => window.open('/preferences-window', '_blank');
+    bar.querySelector('#prSaveNowBtn').onclick = async () => {
+      const r = await fetch('/api/music-prefs/export-now', {method:'POST'});
+      const j = await r.json();
+      showAlert(j.ok ? ('💾 Salvat în dosarul „melodii votate si preferinte”!') : (j.error || 'Eroare'));
+    };
+    container.appendChild(bar);
     if(!preferences || preferences.length === 0){
-      container.innerHTML = '<p class="hint">Nu există preferințe înregistrate încă.</p>';
+      const p = document.createElement('p'); p.className='hint'; p.textContent='Nu există preferințe înregistrate încă.';
+      container.appendChild(p);
       return;
     }
     preferences.forEach(p => {
@@ -9370,6 +10728,11 @@ function handleWSMessage(ev){
     if(pkt.data.radioBots) radioBots = pkt.data.radioBots;
     const fTools = document.getElementById('founderToolsRow');
     if(fTools) fTools.classList.toggle('hidden', !isFounder());
+    if(typeof pkt.data.voiceEnabled === 'boolean') voiceEnabled = pkt.data.voiceEnabled;
+    antiRaidUntil = pkt.data.antiRaidUntil || 0;
+    syncExtraStaffButtons();
+    activeGiveaway = pkt.data.activeGiveaway || null; renderGiveawayBanner();
+    if(pkt.data.staffMacros) staffMacros = pkt.data.staffMacros;
     if(pkt.data.staffContacts) staffContacts = pkt.data.staffContacts;
     if(pkt.data.userReports) userReports = pkt.data.userReports;
     customLinks = pkt.data.customLinks || [];
@@ -9428,6 +10791,7 @@ function handleWSMessage(ev){
       document.getElementById('openAuditPageBtn').classList.remove('hidden');
       document.getElementById('openMultiIPBtn').classList.remove('hidden');
       if(isFounder()) document.getElementById('openFounderIPBtn').classList.remove('hidden');
+      document.getElementById('openTrafficBtn').classList.remove('hidden');
       document.getElementById('adminRoomCreator').classList.remove('hidden');
       document.querySelectorAll('.admin-only-dur').forEach(el => el.classList.remove('hidden'));
       renderStaffKeys(pkt.data.staffKeys);
@@ -9508,6 +10872,18 @@ function handleWSMessage(ev){
   if(pkt.type === 'filters_update'){ antiLinkOn = !!pkt.data.antiLink; antiCapsOn = !!pkt.data.antiCaps; syncFilterButtons(); }
   if(pkt.type === 'lockdown_update'){ if(Number(pkt.data.roomId) === Number(currentRoomId)){ roomLocked = !!pkt.data.locked; syncFilterButtons(); } }
   if(pkt.type === 'trivia_update'){ activeTrivia = pkt.data || null; renderTriviaBanner(); }
+  if(pkt.type === 'voice_enabled_update'){ voiceEnabled = !!(pkt.data && pkt.data.voiceEnabled); syncExtraStaffButtons(); }
+  if(pkt.type === 'anti_raid_update'){ antiRaidUntil = (pkt.data && pkt.data.antiRaidUntil) || 0; syncExtraStaffButtons(); }
+  if(pkt.type === 'giveaway_update'){ activeGiveaway = pkt.data || null; renderGiveawayBanner(); }
+  if(pkt.type === 'macros_update'){ staffMacros = pkt.data || []; const mc = document.getElementById('macrosModalBody'); if(mc && !modalBackdrop.classList.contains('hidden')) renderMacrosContent(mc); }
+  if(pkt.type === 'dedication_read_alert'){
+    showAlert('🔔🎵 Dedicația ta („' + (pkt.data.song || '') + '”) tocmai a fost CITITĂ / DIFUZATĂ pe post de ' + (pkt.data.readBy || 'DJ') + '!');
+    playBeep();
+  }
+  if(pkt.type === 'reactions_update'){
+    const el = msgs.querySelector('[data-id="' + pkt.data.messageId + '"] .react-bar');
+    if(el) renderReactionsInto(el, pkt.data.messageId, pkt.data.reactions || {});
+  }
   if(pkt.type === 'user_profile_data'){ renderUserProfileContent(pkt.data); }
   if(pkt.type === 'ignored_users_update'){ ignoredUsers = pkt.data || []; }
   if(pkt.type === 'pm_history'){
@@ -9772,6 +11148,33 @@ function handleWSMessage(ev){
         tp.textContent = u.top_rank === 1 ? '👑 #1' : u.top_rank === 2 ? '🥈 #2' : '🥉 #3';
         tp.title = u.top_label || 'Câștigător săptămânal';
         left.appendChild(tp);
+      }
+      if(u.member_tenure){
+        const ten = document.createElement('span');
+        ten.className = 'tenure-pill';
+        ten.textContent = '📅 ' + u.member_tenure;
+        ten.title = 'Vechime pe chat';
+        left.appendChild(ten);
+      }
+      if(u.activity_badge){
+        const ab = document.createElement('span');
+        ab.className = 'act-pill';
+        ab.textContent = u.activity_badge;
+        ab.title = 'Insignă săptămânală (' + (u.activity_score || 0) + ' pct activitate)';
+        left.appendChild(ab);
+      }
+      if(u.is_birthday){
+        const bd = document.createElement('span');
+        bd.textContent = '🎂';
+        bd.title = 'Azi este ziua de naștere!';
+        left.appendChild(bd);
+      }
+      if(Array.isArray(u.achievements) && u.achievements.length > 0){
+        const sp = document.createElement('span');
+        sp.className = 'ach-pill';
+        sp.textContent = u.achievements[0];
+        sp.title = 'Insigne fidelitate: ' + u.achievements.join(' • ');
+        left.appendChild(sp);
       }
 
       const bg = document.createElement('span');
@@ -10398,3 +11801,312 @@ if(founderSecret){ document.getElementById('secInput').value = founderSecret; lo
 </script>
 </body>
 </html>`))
+
+var trafficHTMLTemplate = template.Must(template.New("traffic").Parse(`<!DOCTYPE html>
+<html lang="ro">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>📈 Statistici Trafic & Ore de Vârf — Haimana Radio</title>
+<style>
+:root{--bg:#0b0e14;--p:#141923;--p2:#1f2634;--t:#f5f7fb;--m:#a5b0c2;--a:#ff5500;--b:rgba(255,255,255,0.12);--ok:#2f9e44}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--t);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:1100px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.head,.card{background:var(--p);border:1px solid var(--b);border-radius:12px;padding:14px 18px}
+.head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
+h1{margin:0 0 4px;font-size:1.25rem;color:#ffb38a}
+h2{margin:0 0 10px;font-size:1rem;color:#ffd43b}
+.hint{font-size:.82rem;color:var(--m)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input{background:var(--p2);border:1px solid var(--b);color:var(--t);padding:7px 10px;border-radius:8px;font-size:.88rem}
+button{cursor:pointer;border:none;border-radius:8px;font-weight:600;padding:7px 12px;font-size:.82rem}
+.btn-p{background:var(--a);color:#fff}.btn-g{background:var(--p2);color:var(--t);border:1px solid var(--b)}
+.chart{display:flex;align-items:flex-end;gap:6px;height:210px;padding:12px 6px 4px;border-bottom:1px solid var(--b);overflow-x:auto}
+.bar-col{flex:1;min-width:28px;display:flex;flex-direction:column;align-items:center;gap:4px;height:100%;justify-content:flex-end}
+.bar{width:100%;max-width:34px;background:linear-gradient(180deg,#ff922b,#ff5500);border-radius:6px 6px 0 0;min-height:4px;transition:height .25s}
+.bar-val{font-size:.7rem;color:#ffd43b;font-weight:700}
+.bar-lbl{font-size:.7rem;color:var(--m)}
+.hidden{display:none!important}
+.err{color:#ff7b7b;font-size:.85rem;margin-top:6px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div>
+      <h1>📈 Statistici Trafic — Ascultători Online pe Ore & Zile</h1>
+      <div class="hint">Măsurat automat la fiecare 10 minute pentru a programa emisiunile live în intervalele cu cel mai mare public.</div>
+    </div>
+    <div class="row">
+      <button id="refreshBtn" class="btn-p hidden" type="button">🔄 Actualizează</button>
+      <a href="/" class="btn-g" style="text-decoration:none;padding:7px 12px;border-radius:8px;font-size:.82rem;font-weight:600">← Înapoi la Chat</a>
+    </div>
+  </div>
+
+  <div id="authCard" class="card">
+    <div class="row">
+      <input id="secInput" type="password" placeholder="Introdu cheia de Admin / Fondator..." style="min-width:260px" />
+      <button id="authBtn" class="btn-p" type="button">🔑 Autentificare</button>
+    </div>
+    <div id="authErr" class="err"></div>
+  </div>
+
+  <div id="contentArea" class="hidden" style="display:flex;flex-direction:column;gap:14px">
+    <div class="card">
+      <h2>⏰ Vârf Ascultători pe Ore (00:00 – 23:00)</h2>
+      <div id="hoursChart" class="chart"></div>
+    </div>
+    <div class="card">
+      <h2>📅 Vârf Ascultători pe Zilele Săptămânii</h2>
+      <div id="daysChart" class="chart"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+let adminSecret = '';
+try { adminSecret = sessionStorage.getItem('haimana_audit_secret') || ''; } catch(_){}
+
+function renderBarChart(el, items, lblKey){
+  el.innerHTML = '';
+  const maxPeak = Math.max(1, ...items.map(x => x.peak || 0));
+  items.forEach(it => {
+    const col = document.createElement('div');
+    col.className = 'bar-col';
+    const pct = Math.max(3, Math.round(((it.peak || 0) / maxPeak) * 100));
+    col.title = 'Vârf: ' + (it.peak || 0) + ' | Medie: ' + (it.avg || 0).toFixed(1) + ' (' + (it.samples || 0) + ' măsurători)';
+    col.innerHTML = '<div class="bar-val">' + (it.peak || 0) + '</div>'
+      + '<div class="bar" style="height:' + pct + '%"></div>'
+      + '<div class="bar-lbl">' + it[lblKey] + '</div>';
+    el.appendChild(col);
+  });
+}
+
+async function loadData(){
+  const errEl = document.getElementById('authErr');
+  errEl.textContent = '';
+  try{
+    const resp = await fetch('/api/traffic/data', {headers: {'X-Admin-Secret': adminSecret}});
+    const res = await resp.json();
+    if(!resp.ok || !res.ok){
+      errEl.textContent = res.error || 'Acces permis doar Adminilor și Fondatorului.';
+      document.getElementById('authCard').classList.remove('hidden');
+      document.getElementById('contentArea').classList.add('hidden');
+      document.getElementById('refreshBtn').classList.add('hidden');
+      return;
+    }
+    document.getElementById('authCard').classList.add('hidden');
+    document.getElementById('contentArea').classList.remove('hidden');
+    document.getElementById('refreshBtn').classList.remove('hidden');
+    const hrs = (res.hours || []).map(h => ({...h, hLbl: String(h.hour).padStart(2,'0')}));
+    renderBarChart(document.getElementById('hoursChart'), hrs, 'hLbl');
+    renderBarChart(document.getElementById('daysChart'), res.days || [], 'day');
+  } catch(_){ errEl.textContent = 'Eroare de conexiune.'; }
+}
+
+document.getElementById('authBtn').onclick = () => {
+  adminSecret = document.getElementById('secInput').value.trim();
+  try { sessionStorage.setItem('haimana_audit_secret', adminSecret); } catch(_){}
+  loadData();
+};
+document.getElementById('refreshBtn').onclick = loadData;
+if(adminSecret){ document.getElementById('secInput').value = adminSecret; loadData(); }
+</script>
+</body>
+</html>`))
+
+var votedSongsHTMLTemplate = template.Must(template.New("voted_songs").Parse(`<!DOCTYPE html>
+<html lang="ro">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>🔥 Top Piese Votate de Ascultători — Haimana Radio</title>
+<style>
+:root{--bg:#0b0e14;--p:#141923;--p2:#1f2634;--t:#f5f7fb;--m:#a5b0c2;--a:#ff5500;--b:rgba(255,255,255,0.12);--ok:#2f9e44;--w:#f08c00}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--t);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:1120px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.head,.card{background:var(--p);border:1px solid var(--b);border-radius:12px;padding:14px 18px}
+.head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
+h1{margin:0 0 4px;font-size:1.25rem;color:#ffd43b}
+h2{margin:0 0 8px;font-size:1rem;color:#ffb38a}
+.hint{font-size:.82rem;color:var(--m)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input{background:var(--p2);border:1px solid var(--b);color:var(--t);padding:7px 10px;border-radius:8px;font-size:.86rem}
+button,a.btn{cursor:pointer;border:none;border-radius:8px;font-weight:600;padding:7px 12px;font-size:.82rem;text-decoration:none;display:inline-flex;align-items:center;gap:4px}
+.btn-p{background:var(--a);color:#fff}.btn-ok{background:var(--ok);color:#fff}.btn-w{background:var(--w);color:#111}.btn-g{background:var(--p2);color:var(--t);border:1px solid var(--b)}
+table{width:100%;border-collapse:collapse;font-size:.82rem;margin-top:8px}
+th,td{border:1px solid var(--b);padding:6px 8px;text-align:left}
+th{background:rgba(255,255,255,0.05)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div>
+      <h1>🔥 Top Piese Votate de Ascultători</h1>
+      <div id="infoLbl" class="hint">Salvare automată săptămânală în dosarul „melodii votate si preferinte”.</div>
+    </div>
+    <div class="row">
+      <a href="/api/music-prefs/csv?kind=voted" class="btn btn-ok">📥 Export CSV</a>
+      <button id="saveBtn" class="btn-w" type="button">💾 Salvează acum în dosar</button>
+      <a href="/preferences-window" class="btn btn-p">⭐ Fereastră Preferințe</a>
+      <a href="/" class="btn btn-g">← Chat</a>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>🏆 Clasament Top Piese (Săptămâna Curentă)</h2>
+    <table>
+      <thead><tr><th>#</th><th>Piesă</th><th>👍 Îmi place</th><th>👎 Nu-mi place</th></tr></thead>
+      <tbody id="topBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2>👥 Toate Voturile — Nume Ascultător & Piesa Votată</h2>
+      <input id="qInp" type="text" placeholder="🔍 Caută ascultător sau piesă..." style="min-width:240px" />
+    </div>
+    <table>
+      <thead><tr><th>Nume Ascultător</th><th>Piesa Votată</th><th>Vot</th><th>Data / Ora</th></tr></thead>
+      <tbody id="detBody"></tbody>
+    </table>
+  </div>
+</div>
+<script>
+let allDetails = [];
+function esc(s){return String(s||'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');}
+function fDT(ts){return new Date(ts).toLocaleString('ro-RO');}
+function drawDetails(){
+  const q = document.getElementById('qInp').value.trim().toLowerCase();
+  const tb = document.getElementById('detBody');
+  tb.innerHTML = '';
+  const list = allDetails.filter(d => !q || (d.username||'').toLowerCase().includes(q) || (d.song||'').toLowerCase().includes(q));
+  list.forEach(d => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td><strong>' + esc(d.username) + '</strong></td><td>' + esc(d.song) + '</td><td>' + esc(d.vote_label) + '</td><td>' + esc(fDT(d.created_at)) + '</td>';
+    tb.appendChild(tr);
+  });
+  if(list.length === 0) tb.innerHTML = '<tr><td colspan="4" class="hint">Nicio înregistrare.</td></tr>';
+}
+async function load(){
+  const r = await fetch('/api/music-prefs/data');
+  const d = await r.json();
+  document.getElementById('infoLbl').textContent = 'Perioadă: ' + (d.weekRange || '') + ' • Dosar automat: „' + (d.exportFolder || '') + '”';
+  const tb = document.getElementById('topBody');
+  tb.innerHTML = '';
+  (d.topSongs || []).forEach((s, i) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td><strong>#' + (i+1) + '</strong></td><td><strong>' + esc(s.song) + '</strong></td><td style="color:#51cf66">' + s.likes + '</td><td style="color:#ff8787">' + s.dislikes + '</td>';
+    tb.appendChild(tr);
+  });
+  if((d.topSongs || []).length === 0) tb.innerHTML = '<tr><td colspan="4" class="hint">Încă nu sunt piese votate.</td></tr>';
+  allDetails = d.voteDetails || [];
+  drawDetails();
+}
+document.getElementById('qInp').addEventListener('input', drawDetails);
+document.getElementById('saveBtn').onclick = async () => {
+  const r = await fetch('/api/music-prefs/export-now', {method:'POST'});
+  const j = await r.json();
+  alert(j.ok ? ('Salvat cu succes în: ' + j.folder) : (j.error || 'Eroare'));
+};
+load();
+</script>
+</body>
+</html>`))
+
+var prefsWindowHTMLTemplate = template.Must(template.New("prefs_window").Parse(`<!DOCTYPE html>
+<html lang="ro">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>⭐ Preferințe & Piese Cerute de Ascultători — Haimana Radio</title>
+<style>
+:root{--bg:#0b0e14;--p:#141923;--p2:#1f2634;--t:#f5f7fb;--m:#a5b0c2;--a:#ff5500;--b:rgba(255,255,255,0.12);--ok:#2f9e44;--w:#f08c00}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--t);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:1120px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.head,.card{background:var(--p);border:1px solid var(--b);border-radius:12px;padding:14px 18px}
+.head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
+h1{margin:0 0 4px;font-size:1.25rem;color:#ffd43b}
+h2{margin:0 0 8px;font-size:1rem;color:#ffb38a}
+.hint{font-size:.82rem;color:var(--m)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input{background:var(--p2);border:1px solid var(--b);color:var(--t);padding:7px 10px;border-radius:8px;font-size:.86rem}
+button,a.btn{cursor:pointer;border:none;border-radius:8px;font-weight:600;padding:7px 12px;font-size:.82rem;text-decoration:none;display:inline-flex;align-items:center;gap:4px}
+.btn-p{background:var(--a);color:#fff}.btn-ok{background:var(--ok);color:#fff}.btn-w{background:var(--w);color:#111}.btn-g{background:var(--p2);color:var(--t);border:1px solid var(--b)}
+table{width:100%;border-collapse:collapse;font-size:.82rem;margin-top:8px}
+th,td{border:1px solid var(--b);padding:6px 8px;text-align:left}
+th{background:rgba(255,255,255,0.05)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div>
+      <h1>⭐ Preferințe & Piese Cerute de Ascultători</h1>
+      <div id="infoLbl" class="hint">Salvare automată săptămânală în dosarul „melodii votate si preferinte”.</div>
+    </div>
+    <div class="row">
+      <a href="/api/music-prefs/csv?kind=prefs" class="btn btn-ok">📥 Export CSV</a>
+      <button id="saveBtn" class="btn-w" type="button">💾 Salvează acum în dosar</button>
+      <a href="/voted-songs" class="btn btn-p">🔥 Fereastră Piese Votate</a>
+      <a href="/" class="btn btn-g">← Chat</a>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2>🎵 Piese Cerute / Dedicații & ⭐ Preferințe Muzicale</h2>
+      <input id="qInp" type="text" placeholder="🔍 Caută ascultător sau piesă..." style="min-width:240px" />
+    </div>
+    <table>
+      <thead><tr><th>Tip</th><th>Nume Ascultător</th><th>Piesa Cerută / Preferința</th><th>Detalii / Destinatar</th><th>Data / Ora</th></tr></thead>
+      <tbody id="rowsBody"></tbody>
+    </table>
+  </div>
+</div>
+<script>
+let allRows = [];
+function esc(s){return String(s||'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');}
+function fDT(ts){return new Date(ts).toLocaleString('ro-RO');}
+function draw(){
+  const q = document.getElementById('qInp').value.trim().toLowerCase();
+  const tb = document.getElementById('rowsBody');
+  tb.innerHTML = '';
+  const list = allRows.filter(r => !q || (r.user||'').toLowerCase().includes(q) || (r.item||'').toLowerCase().includes(q) || (r.details||'').toLowerCase().includes(q));
+  list.forEach(r => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td>' + esc(r.kind) + '</td><td><strong>' + esc(r.user) + '</strong></td><td><strong>' + esc(r.item) + '</strong></td><td>' + esc(r.details) + '</td><td>' + esc(fDT(r.at)) + '</td>';
+    tb.appendChild(tr);
+  });
+  if(list.length === 0) tb.innerHTML = '<tr><td colspan="5" class="hint">Nicio înregistrare.</td></tr>';
+}
+async function load(){
+  const r = await fetch('/api/music-prefs/data');
+  const d = await r.json();
+  document.getElementById('infoLbl').textContent = 'Perioadă: ' + (d.weekRange || '') + ' • Dosar automat: „' + (d.exportFolder || '') + '”';
+  allRows = [];
+  (d.dedications || []).forEach(x => {
+    const det = (x.recipient ? 'Pentru: ' + x.recipient : '') + (x.note ? (x.recipient ? ' | ' : '') + x.note : '');
+    allRows.push({kind: '🎵 Piesă Cerută', user: x.sender, item: x.song, details: det, at: x.created_at});
+  });
+  (d.preferences || []).forEach(x => {
+    allRows.push({kind: '⭐ Preferință', user: x.username, item: x.preference, details: '', at: x.created_at});
+  });
+  allRows.sort((a, b) => (b.at || 0) - (a.at || 0));
+  draw();
+}
+document.getElementById('qInp').addEventListener('input', draw);
+document.getElementById('saveBtn').onclick = async () => {
+  const r = await fetch('/api/music-prefs/export-now', {method:'POST'});
+  const j = await r.json();
+  alert(j.ok ? ('Salvat cu succes în: ' + j.folder) : (j.error || 'Eroare'));
+};
+load();
+</script>
+</body>
+</html>`))
+
