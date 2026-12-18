@@ -24,7 +24,7 @@ import (
 
 const (
 	maxTransferBytes = 10 << 30 // 10 GB
-	maxVaultBytes    = 5 << 30  // 5 GB
+	maxVaultBytes    = 10 << 30 // 10 GB
 )
 
 type RoleCredential struct {
@@ -33,10 +33,11 @@ type RoleCredential struct {
 }
 
 type Config struct {
-	Port         string
-	AdminSecrets []RoleCredential
-	ModSecrets   []RoleCredential
-	SlowModeSec  int
+	Port          string
+	FounderSecret string
+	AdminSecrets  []RoleCredential
+	ModSecrets    []RoleCredential
+	SlowModeSec   int
 }
 
 type Client struct {
@@ -74,8 +75,9 @@ type ChatMessage struct {
 	CreatedAt  int64  `json:"created_at"`
 	Deleted    int    `json:"deleted"`
 	DeletedBy  string `json:"deleted_by,omitempty"`
-	TopRank    int    `json:"top_rank,omitempty"`
-	TopLabel   string `json:"top_label,omitempty"`
+	TopRank         int    `json:"top_rank,omitempty"`
+	TopLabel        string `json:"top_label,omitempty"`
+	CanManageAdmins bool   `json:"can_manage_admins,omitempty"`
 }
 
 type LoginRecord struct {
@@ -156,9 +158,19 @@ type TransferEntry struct {
 }
 
 type UserPermission struct {
-	Username    string `json:"username"`
-	CanUpload   bool   `json:"can_upload"`
-	CanDownload bool   `json:"can_download"`
+	Username            string `json:"username"`
+	CanUpload           bool   `json:"can_upload"`
+	CanDownload         bool   `json:"can_download"`
+	CanTransferUpload   bool   `json:"can_transfer_upload"`
+	CanTransferDownload bool   `json:"can_transfer_download"`
+}
+
+type AccessRequest struct {
+	ID        int64  `json:"id"`
+	Username  string `json:"username"`
+	ReqType   string `json:"req_type"` // "vault_10gb" or "transfer_10gb" or "help"
+	Note      string `json:"note"`
+	CreatedAt int64  `json:"created_at"`
 }
 
 type UserInfo struct {
@@ -169,8 +181,10 @@ type UserInfo struct {
 	BadAlert  bool   `json:"bad_alert"`
 	BadCount  int    `json:"bad_count"`
 	SessionAt int64  `json:"session_at"`
-	TopRank   int    `json:"top_rank,omitempty"`   // 1, 2, 3 (castigatori saptamanali)
-	TopLabel  string `json:"top_label,omitempty"`
+	TopRank       int    `json:"top_rank,omitempty"`   // 1, 2, 3 (castigatori saptamanali)
+	TopLabel      string `json:"top_label,omitempty"`
+	HasPendingReq   bool   `json:"has_pending_req,omitempty"`
+	CanManageAdmins bool   `json:"can_manage_admins,omitempty"`
 }
 
 type LeaderboardEntry struct {
@@ -236,6 +250,7 @@ type Hub struct {
 	baseDir      string
 	transfersDir string
 	vaultDir     string
+	avatarsDir   string
 	cfg          Config
 	clients      map[*Client]bool
 	mutedUntil   map[string]int64
@@ -259,8 +274,10 @@ func main() {
 
 	transfersDir := filepath.Join(baseDir, "transfers_10gb")
 	vaultDir := filepath.Join(baseDir, "vault_5gb")
+	avatarsDir := filepath.Join(baseDir, "avatars")
 	_ = os.MkdirAll(transfersDir, 0755)
 	_ = os.MkdirAll(vaultDir, 0755)
+	_ = os.MkdirAll(avatarsDir, 0755)
 
 	dbPath := filepath.Join(baseDir, "haimana_chat.db")
 	db, err := sql.Open("sqlite", dbPath)
@@ -279,6 +296,7 @@ func main() {
 		baseDir:      baseDir,
 		transfersDir: transfersDir,
 		vaultDir:     vaultDir,
+		avatarsDir:   avatarsDir,
 		cfg:          cfg,
 		clients:      make(map[*Client]bool),
 		mutedUntil:   make(map[string]int64),
@@ -312,6 +330,8 @@ func main() {
 	mux.HandleFunc("/api/bg", hub.handleGetBg)
 	mux.HandleFunc("/api/bg/upload", hub.handleUploadBg)
 	mux.HandleFunc("/api/bg/remove", hub.handleRemoveBg)
+	mux.HandleFunc("/api/avatar", hub.handleGetAvatar)
+	mux.HandleFunc("/api/avatar/upload", hub.handleUploadAvatar)
 	mux.HandleFunc("/api/tracks/import", hub.handleImportTracks)
 	mux.HandleFunc("/api/transfer/upload", hub.handleTransferUpload)
 	mux.HandleFunc("/api/vault/upload", hub.handleVaultUpload)
@@ -364,16 +384,17 @@ func parseRoleCreds(raw string, defaultPrefix string) []RoleCredential {
 
 func loadConfig(baseDir string) Config {
 	cfg := Config{
-		Port:         "3080",
-		AdminSecrets: []RoleCredential{{Label: "Admin Principal", Secret: "HaimanaAdmin2026"}},
-		ModSecrets:   []RoleCredential{{Label: "Moderator #1", Secret: "HaimanaMod2026"}},
-		SlowModeSec:  2,
+		Port:          "3080",
+		FounderSecret: "HaimanaFondator2026",
+		AdminSecrets:  []RoleCredential{{Label: "Admin Principal", Secret: "HaimanaAdmin2026"}},
+		ModSecrets:    []RoleCredential{{Label: "Moderator #1", Secret: "HaimanaMod2026"}},
+		SlowModeSec:   2,
 	}
 
 	cfgFile := filepath.Join(baseDir, "config.txt")
 	raw, err := os.ReadFile(cfgFile)
 	if err != nil {
-		defaultContent := "PORT=3080\nADMIN_SECRETS=HaimanaAdmin2026\nMOD_SECRETS=HaimanaMod2026\nSLOW_MODE_SEC=2\n"
+		defaultContent := "PORT=3080\nFOUNDER_SECRET=HaimanaFondator2026\nADMIN_SECRETS=HaimanaAdmin2026\nMOD_SECRETS=HaimanaMod2026\nSLOW_MODE_SEC=2\n"
 		_ = os.WriteFile(cfgFile, []byte(defaultContent), 0600)
 		return cfg
 	}
@@ -396,6 +417,10 @@ func loadConfig(baseDir string) Config {
 		case "PORT":
 			if v != "" {
 				cfg.Port = v
+			}
+		case "FOUNDER_SECRET":
+			if v != "" {
+				cfg.FounderSecret = v
 			}
 		case "ADMIN_SECRETS", "ADMIN_SECRET":
 			parsedAdmins = append(parsedAdmins, parseRoleCreds(v, "Admin")...)
@@ -524,7 +549,16 @@ func initDB(db *sql.DB, defaultSlow int) error {
 		CREATE TABLE IF NOT EXISTS user_permissions (
 			username TEXT PRIMARY KEY,
 			can_upload INTEGER NOT NULL DEFAULT 0,
-			can_download INTEGER NOT NULL DEFAULT 0
+			can_download INTEGER NOT NULL DEFAULT 0,
+			can_transfer_upload INTEGER NOT NULL DEFAULT 1,
+			can_transfer_download INTEGER NOT NULL DEFAULT 1
+		);
+		CREATE TABLE IF NOT EXISTS access_requests (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			username TEXT NOT NULL,
+			req_type TEXT NOT NULL DEFAULT 'vault_10gb',
+			note TEXT DEFAULT '',
+			created_at INTEGER NOT NULL
 		);
 		CREATE TABLE IF NOT EXISTS weekly_stats (
 			week_key TEXT NOT NULL,
@@ -555,6 +589,16 @@ func initDB(db *sql.DB, defaultSlow int) error {
 			details TEXT DEFAULT '',
 			created_at INTEGER NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS manual_listeners (
+			username TEXT PRIMARY KEY,
+			granted_by TEXT DEFAULT '',
+			created_at INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS admin_managers (
+			username TEXT PRIMARY KEY,
+			granted_by TEXT DEFAULT '',
+			created_at INTEGER NOT NULL
+		);
 	`)
 	if err != nil {
 		return err
@@ -569,6 +613,8 @@ func initDB(db *sql.DB, defaultSlow int) error {
 	_, _ = db.Exec(`ALTER TABLE messages ADD COLUMN bad_words TEXT DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE bans ADD COLUMN duration_label TEXT NOT NULL DEFAULT 'Permanent'`)
 	_, _ = db.Exec(`ALTER TABLE bans ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`)
+	_, _ = db.Exec(`ALTER TABLE user_permissions ADD COLUMN can_transfer_upload INTEGER NOT NULL DEFAULT 1`)
+	_, _ = db.Exec(`ALTER TABLE user_permissions ADD COLUMN can_transfer_download INTEGER NOT NULL DEFAULT 1`)
 
 	var roomCnt int
 	_ = db.QueryRow(`SELECT COUNT(*) FROM rooms`).Scan(&roomCnt)
@@ -682,8 +728,12 @@ func (h *Hub) syncConfigFile() {
 	}
 	h.mu.RUnlock()
 
-	content := fmt.Sprintf("PORT=%s\nADMIN_SECRETS=%s\nMOD_SECRETS=%s\nSLOW_MODE_SEC=%d\n",
-		port, strings.Join(admList, ","), strings.Join(modList, ","), slow)
+	founderSec := h.cfg.FounderSecret
+	if founderSec == "" {
+		founderSec = "HaimanaFondator2026"
+	}
+	content := fmt.Sprintf("PORT=%s\nFOUNDER_SECRET=%s\nADMIN_SECRETS=%s\nMOD_SECRETS=%s\nSLOW_MODE_SEC=%d\n",
+		port, founderSec, strings.Join(admList, ","), strings.Join(modList, ","), slow)
 	_ = os.WriteFile(filepath.Join(h.baseDir, "config.txt"), []byte(content), 0600)
 }
 
@@ -1026,6 +1076,9 @@ func weekAgeDays(weekKey string) int {
 }
 
 func canRoleDeleteTopWeek(role, weekKey string) (bool, string) {
+	if role == "founder" {
+		return true, ""
+	}
 	age := weekAgeDays(weekKey)
 	if role == "admin" {
 		if age < 14 {
@@ -1162,25 +1215,25 @@ func (h *Hub) detectBadWords(text string) []string {
 }
 
 func (h *Hub) isAdminUsername(name string) bool {
-	if tc := h.findClientByUsername(name); tc != nil && tc.role == "admin" {
+	if tc := h.findClientByUsername(name); tc != nil && isAdminOrAbove(tc.role) {
 		return true
 	}
 	var cnt int
-	_ = h.db.QueryRow(`SELECT COUNT(*) FROM login_logs WHERE LOWER(username) = LOWER(?) AND role = 'admin'`, name).Scan(&cnt)
+	_ = h.db.QueryRow(`SELECT COUNT(*) FROM login_logs WHERE LOWER(username) = LOWER(?) AND role IN ('admin','founder')`, name).Scan(&cnt)
 	return cnt > 0
 }
 
 func (h *Hub) isAdminIP(ip string) bool {
 	h.mu.RLock()
 	for c := range h.clients {
-		if c.role == "admin" && c.ip == ip {
+		if isAdminOrAbove(c.role) && c.ip == ip {
 			h.mu.RUnlock()
 			return true
 		}
 	}
 	h.mu.RUnlock()
 	var cnt int
-	_ = h.db.QueryRow(`SELECT COUNT(*) FROM login_logs WHERE ip_address = ? AND role = 'admin'`, ip).Scan(&cnt)
+	_ = h.db.QueryRow(`SELECT COUNT(*) FROM login_logs WHERE ip_address = ? AND role IN ('admin','founder')`, ip).Scan(&cnt)
 	return cnt > 0
 }
 
@@ -1209,9 +1262,9 @@ func (h *Hub) getRoomsForRole(role string) []Room {
 func canAccessRoom(role, accessType string) bool {
 	switch accessType {
 	case "admin":
-		return role == "admin"
+		return isAdminOrAbove(role)
 	case "staff":
-		return role == "admin" || role == "moderator"
+		return isStaff(role)
 	default:
 		return true
 	}
@@ -1521,8 +1574,17 @@ func (h *Hub) getTransferHistory() []TransferEntry {
 	return list
 }
 
+func (h *Hub) isModeratorUsername(name string) bool {
+	if tc := h.findClientByUsername(name); tc != nil && tc.role == "moderator" {
+		return true
+	}
+	var cnt int
+	_ = h.db.QueryRow(`SELECT COUNT(*) FROM login_logs WHERE LOWER(username) = LOWER(?) AND role = 'moderator'`, name).Scan(&cnt)
+	return cnt > 0
+}
+
 func (h *Hub) getAllUserPermissions() []UserPermission {
-	rows, err := h.db.Query(`SELECT username, can_upload, can_download FROM user_permissions ORDER BY username ASC`)
+	rows, err := h.db.Query(`SELECT username, can_upload, can_download, COALESCE(can_transfer_upload,1), COALESCE(can_transfer_download,1) FROM user_permissions ORDER BY username ASC`)
 	if err != nil {
 		return []UserPermission{}
 	}
@@ -1531,12 +1593,14 @@ func (h *Hub) getAllUserPermissions() []UserPermission {
 	var list []UserPermission
 	for rows.Next() {
 		var u string
-		var up, down int
-		if err := rows.Scan(&u, &up, &down); err == nil {
+		var up, down, tup, tdown int
+		if err := rows.Scan(&u, &up, &down, &tup, &tdown); err == nil {
 			list = append(list, UserPermission{
-				Username:    u,
-				CanUpload:   up != 0,
-				CanDownload: down != 0,
+				Username:            u,
+				CanUpload:           up != 0,
+				CanDownload:         down != 0,
+				CanTransferUpload:   tup != 0,
+				CanTransferDownload: tdown != 0,
 			})
 		}
 	}
@@ -1547,15 +1611,59 @@ func (h *Hub) getAllUserPermissions() []UserPermission {
 }
 
 func (h *Hub) getUserVaultPerms(username, role string) (bool, bool) {
-	if role == "admin" {
+	if isAdminOrAbove(role) {
 		return true, true
 	}
 	var up, down int
 	err := h.db.QueryRow(`SELECT can_upload, can_download FROM user_permissions WHERE LOWER(username) = LOWER(?)`, username).Scan(&up, &down)
 	if err != nil {
+		// Moderatori au liber implicit la Dosare/Fișiere 10GB; utilizatorii simpli cer aprobare
+		if role == "moderator" {
+			return true, true
+		}
 		return false, false
 	}
 	return up != 0, down != 0
+}
+
+func (h *Hub) getUserTransferPerms(username, role string) (bool, bool) {
+	if isAdminOrAbove(role) {
+		return true, true
+	}
+	var tup, tdown int
+	err := h.db.QueryRow(`SELECT COALESCE(can_transfer_upload,1), COALESCE(can_transfer_download,1) FROM user_permissions WHERE LOWER(username) = LOWER(?)`, username).Scan(&tup, &tdown)
+	if err != nil {
+		// Transferul 10GB este liber implicit pentru toată lumea
+		return true, true
+	}
+	return tup != 0, tdown != 0
+}
+
+func (h *Hub) getAccessRequests() []AccessRequest {
+	rows, err := h.db.Query(`SELECT id, username, req_type, COALESCE(note,''), created_at FROM access_requests ORDER BY id DESC LIMIT 100`)
+	if err != nil {
+		return []AccessRequest{}
+	}
+	defer rows.Close()
+	var list []AccessRequest
+	for rows.Next() {
+		var r AccessRequest
+		if err := rows.Scan(&r.ID, &r.Username, &r.ReqType, &r.Note, &r.CreatedAt); err == nil {
+			list = append(list, r)
+		}
+	}
+	if list == nil {
+		return []AccessRequest{}
+	}
+	return list
+}
+
+func (h *Hub) getPendingReqUsersMap() map[string]bool {
+	out := make(map[string]bool)
+	for _, r := range h.getAccessRequests() {
+		out[strings.ToLower(r.Username)] = true
+	}
+	return out
 }
 
 func (h *Hub) addSongsToHistory(songs []string, setFirstAsNowPlaying bool) {
@@ -1676,7 +1784,7 @@ func (h *Hub) handleUploadBg(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret := strings.TrimSpace(r.Header.Get("X-Admin-Secret"))
-	if h.resolveRole(secret) != "admin" {
+	if !isAdminOrAbove(h.resolveRole(secret)) {
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Doar Adminul poate schimba poza de fundal."})
 		return
@@ -1729,7 +1837,7 @@ func (h *Hub) handleRemoveBg(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret := strings.TrimSpace(r.Header.Get("X-Admin-Secret"))
-	if h.resolveRole(secret) != "admin" {
+	if !isAdminOrAbove(h.resolveRole(secret)) {
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Doar Adminul poate elimina poza de fundal."})
 		return
@@ -1751,7 +1859,7 @@ func (h *Hub) handleImportTracks(w http.ResponseWriter, r *http.Request) {
 	}
 	secret := strings.TrimSpace(r.Header.Get("X-Staff-Secret"))
 	role := h.resolveRole(secret)
-	if role != "admin" && role != "moderator" {
+	if !isStaff(role) {
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Doar Adminii și Moderatorii pot încărca lista de piese."})
 		return
@@ -1851,7 +1959,14 @@ func (h *Hub) saveStreamedUpload(w http.ResponseWriter, r *http.Request, channel
 		canUp, _ := h.getUserVaultPerms(sender, role)
 		if !canUp {
 			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Nu ai permisiune de încărcare de la Admin."})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Nu ai permisiune de încărcare în Dosare/Fișiere 10GB. Cere aprobare unui Admin sau Moderator."})
+			return
+		}
+	} else {
+		canTrUp, _ := h.getUserTransferPerms(sender, role)
+		if !canTrUp {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Dreptul tău de a trimite transferuri a fost revocat."})
 			return
 		}
 	}
@@ -1927,6 +2042,7 @@ func (h *Hub) saveStreamedUpload(w http.ResponseWriter, r *http.Request, channel
 
 	hist := h.getTransferHistory()
 	h.broadcast("transfer_history_update", hist)
+	h.broadcast("disk_usage_update", h.getDiskUsage())
 
 	// Notificare dedicată pentru Admini la orice transfer
 	h.broadcastToAdmins("admin_transfer_notice", map[string]any{
@@ -1969,7 +2085,13 @@ func (h *Hub) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 	if channel == "vault_5gb" {
 		_, canDown := h.getUserVaultPerms(username, role)
 		if !canDown {
-			http.Error(w, "Nu ai permisiune de descărcare de la Admin.", http.StatusForbidden)
+			http.Error(w, "Nu ai permisiune de descărcare din Dosare/Fișiere 10GB.", http.StatusForbidden)
+			return
+		}
+	} else {
+		_, canTrDown := h.getUserTransferPerms(username, role)
+		if !canTrDown {
+			http.Error(w, "Dreptul tău de a descărca transferuri a fost revocat.", http.StatusForbidden)
 			return
 		}
 	}
@@ -2037,16 +2159,32 @@ func matchesAnyRole(input string, list []RoleCredential) bool {
 	return false
 }
 
+func isFounder(role string) bool {
+	return role == "founder"
+}
+
+func isAdminOrAbove(role string) bool {
+	return role == "founder" || role == "admin"
+}
+
+func isStaff(role string) bool {
+	return role == "founder" || role == "admin" || role == "moderator"
+}
+
 func (h *Hub) resolveRole(secret string) string {
 	s := strings.TrimSpace(secret)
 	if s == "" {
 		return "user"
 	}
 	h.mu.RLock()
+	founderSec := h.cfg.FounderSecret
 	admins := h.cfg.AdminSecrets
 	mods := h.cfg.ModSecrets
 	h.mu.RUnlock()
 
+	if founderSec != "" && subtle.ConstantTimeCompare([]byte(s), []byte(founderSec)) == 1 {
+		return "founder"
+	}
 	if matchesAnyRole(s, admins) {
 		return "admin"
 	}
@@ -2054,6 +2192,198 @@ func (h *Hub) resolveRole(secret string) string {
 		return "moderator"
 	}
 	return "user"
+}
+
+func (h *Hub) isManualListener(username string) bool {
+	var cnt int
+	_ = h.db.QueryRow(`SELECT COUNT(*) FROM manual_listeners WHERE LOWER(username) = LOWER(?)`, username).Scan(&cnt)
+	return cnt > 0
+}
+
+func (h *Hub) isAdminManager(username string) bool {
+	var cnt int
+	_ = h.db.QueryRow(`SELECT COUNT(*) FROM admin_managers WHERE LOWER(username) = LOWER(?)`, username).Scan(&cnt)
+	return cnt > 0
+}
+
+func (h *Hub) canUserManageAdmins(username, role string) bool {
+	if role == "founder" {
+		return true
+	}
+	if role == "admin" || role == "moderator" {
+		return h.isAdminManager(username)
+	}
+	return false
+}
+
+func (h *Hub) getAdminManagersMap() map[string]bool {
+	out := make(map[string]bool)
+	rows, err := h.db.Query(`SELECT username FROM admin_managers`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var u string
+		if err := rows.Scan(&u); err == nil && u != "" {
+			out[strings.ToLower(u)] = true
+		}
+	}
+	return out
+}
+
+func (h *Hub) getAdminManagersList() []string {
+	rows, err := h.db.Query(`SELECT username FROM admin_managers ORDER BY username ASC`)
+	if err != nil {
+		return []string{}
+	}
+	defer rows.Close()
+	var list []string
+	for rows.Next() {
+		var u string
+		if err := rows.Scan(&u); err == nil && u != "" {
+			list = append(list, u)
+		}
+	}
+	if list == nil {
+		return []string{}
+	}
+	return list
+}
+
+func (h *Hub) effectiveUserRole(username, baseRole string) string {
+	if baseRole != "user" {
+		return baseRole
+	}
+	winners := h.getPriorityWinnersMap()
+	if winners[strings.ToLower(username)] > 0 || h.isManualListener(username) {
+		return "listener"
+	}
+	return "user"
+}
+
+func dirSizeBytes(dir string) int64 {
+	var total int64
+	_ = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && info != nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+func (h *Hub) getDiskUsage() map[string]int64 {
+	tr := dirSizeBytes(h.transfersDir)
+	v := dirSizeBytes(h.vaultDir)
+	return map[string]int64{
+		"transferBytes": tr,
+		"vaultBytes":    v,
+		"totalBytes":    tr + v,
+	}
+}
+
+func sanitizeAvatarKey(username string) string {
+	u := strings.ToLower(strings.TrimSpace(username))
+	var b strings.Builder
+	for _, r := range u {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	res := b.String()
+	if res == "" {
+		return "user"
+	}
+	return res
+}
+
+func (h *Hub) findAvatarFile(username string) string {
+	key := sanitizeAvatarKey(username)
+	for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp"} {
+		p := filepath.Join(h.avatarsDir, key+ext)
+		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 0 {
+			return p
+		}
+	}
+	return ""
+}
+
+func (h *Hub) handleGetAvatar(w http.ResponseWriter, r *http.Request) {
+	u := cleanUsername(r.URL.Query().Get("u"))
+	if u == "" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	p := h.findAvatarFile(u)
+	if p == "" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(p))
+	switch ext {
+	case ".png":
+		w.Header().Set("Content-Type", "image/png")
+	case ".webp":
+		w.Header().Set("Content-Type", "image/webp")
+	default:
+		w.Header().Set("Content-Type", "image/jpeg")
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeFile(w, r, p)
+}
+
+func (h *Hub) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	sender := cleanUsername(r.Header.Get("X-Sender"))
+	if sender == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Utilizator necunoscut."})
+		return
+	}
+	if err := r.ParseMultipartForm(4 << 20); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Poza este prea mare (maxim 3 MB)."})
+		return
+	}
+	file, header, err := r.FormFile("avatar")
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Lipsă imagine."})
+		return
+	}
+	defer file.Close()
+
+	ext := strings.ToLower(filepath.Ext(header.Filename))
+	if ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp" {
+		ext = ".jpg"
+	}
+	key := sanitizeAvatarKey(sender)
+	for _, oldExt := range []string{".jpg", ".jpeg", ".png", ".webp"} {
+		_ = os.Remove(filepath.Join(h.avatarsDir, key+oldExt))
+	}
+	outPath := filepath.Join(h.avatarsDir, key+ext)
+	out, err := os.Create(outPath)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Nu pot salva avatarul."})
+		return
+	}
+	defer out.Close()
+	if _, err := io.Copy(out, io.LimitReader(file, 3<<20)); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	ts := time.Now().UnixMilli()
+	h.broadcast("avatar_update", map[string]any{"username": sender, "ts": ts})
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "ts": ts})
 }
 
 func cleanUsername(raw string) string {
@@ -2213,11 +2543,15 @@ func (h *Hub) recentRoomMessages(roomID int64, beforeID int64, limit int) []Chat
 	}
 	defer rows.Close()
 
+	mgrMap := h.getAdminManagersMap()
 	var list []ChatMessage
 	for rows.Next() {
 		var m ChatMessage
 		if err := rows.Scan(&m.ID, &m.RoomID, &m.Username, &m.Role, &m.Text, &m.ReplyToID, &m.ReplyUser, &m.ReplyText,
 			&m.HasBadWord, &m.BadWords, &m.CreatedAt, &m.Deleted, &m.DeletedBy); err == nil {
+			if (m.Role == "admin" || m.Role == "moderator") && mgrMap[strings.ToLower(m.Username)] {
+				m.CanManageAdmins = true
+			}
 			list = append(list, m)
 		}
 	}
@@ -2232,7 +2566,7 @@ func (h *Hub) recentRoomMessages(roomID int64, beforeID int64, limit int) []Chat
 
 
 func (h *Hub) recordStaffAction(actor, role, action, target, details string) {
-	if role != "admin" && role != "moderator" {
+	if !isStaff(role) {
 		return
 	}
 	_, _ = h.db.Exec(`
@@ -2331,12 +2665,17 @@ func (h *Hub) handleAuditData(w http.ResponseWriter, r *http.Request) {
 	if secret == "" {
 		secret = strings.TrimSpace(r.URL.Query().Get("secret"))
 	}
-	if h.resolveRole(secret) != "admin" {
+	if !isAdminOrAbove(h.resolveRole(secret)) {
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Acces permis doar Adminilor."})
 		return
 	}
 	logs := h.getStaffAuditLogs(1000)
+	if h.resolveRole(secret) == "founder" {
+		for i := range logs {
+			logs[i].CanDelete = true
+		}
+	}
 
 	// Agregare statistici per Moderator / Admin
 	type staffSummary struct {
@@ -2380,7 +2719,7 @@ func (h *Hub) handleAuditDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret := strings.TrimSpace(r.Header.Get("X-Admin-Secret"))
-	if h.resolveRole(secret) != "admin" {
+	if !isAdminOrAbove(h.resolveRole(secret)) {
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Doar Adminii pot șterge intrări din jurnal."})
 		return
@@ -2401,9 +2740,9 @@ func (h *Hub) handleAuditDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sixMonthsAgoMs := time.Now().AddDate(0, -6, 0).UnixMilli()
-	if createdAt > sixMonthsAgoMs {
+	if h.resolveRole(secret) != "founder" && createdAt > sixMonthsAgoMs {
 		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Ștergerea manuală este blocată pentru înregistrările mai noi de 6 luni."})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Ștergerea manuală este blocată pentru înregistrările mai noi de 6 luni (doar Fondatorul poate șterge oricând)."})
 		return
 	}
 	_, _ = h.db.Exec(`DELETE FROM staff_audit_logs WHERE id = ?`, req.ID)
@@ -2498,7 +2837,7 @@ func (h *Hub) broadcastToStaff(eventType string, data any) {
 		if c.username == "" {
 			continue
 		}
-		if c.role == "admin" || c.role == "moderator" {
+		if isStaff(c.role) {
 			select {
 			case c.send <- payload:
 			default:
@@ -2518,7 +2857,7 @@ func (h *Hub) broadcastToAdmins(eventType string, data any) {
 		if c.username == "" {
 			continue
 		}
-		if c.role == "admin" {
+		if isAdminOrAbove(c.role) {
 			select {
 			case c.send <- payload:
 			default:
@@ -2539,7 +2878,7 @@ func (h *Hub) broadcastLeaderboard() {
 	}
 	h.mu.RUnlock()
 	for _, c := range list {
-		if c.role == "admin" || c.role == "moderator" {
+		if isStaff(c.role) {
 			c.sendEvent("leaderboard_update", staffLB)
 		} else {
 			c.sendEvent("leaderboard_update", userLB)
@@ -2565,6 +2904,7 @@ func (h *Hub) broadcastUsers() {
 	h.mu.RUnlock()
 
 	winners := h.getPriorityWinnersMap()
+	pendingMap := h.getPendingReqUsersMap()
 	users := make([]UserInfo, 0, len(rawClients))
 	for _, c := range rawClients {
 		h.mu.RLock()
@@ -2572,15 +2912,17 @@ func (h *Hub) broadcastUsers() {
 		h.mu.RUnlock()
 		rk := winners[strings.ToLower(c.username)]
 		users = append(users, UserInfo{
-			ID:        c.id,
-			Username:  c.username,
-			Role:      c.role,
-			RoomID:    c.roomID,
-			BadAlert:  alertExp > nowMs,
-			BadCount:  h.getUserBadCount(c.username),
-			SessionAt: c.joinedAt,
-			TopRank:   rk,
-			TopLabel:  topRankBadgeLabel(rk),
+			ID:            c.id,
+			Username:      c.username,
+			Role:          c.role,
+			RoomID:        c.roomID,
+			BadAlert:      alertExp > nowMs,
+			BadCount:      h.getUserBadCount(c.username),
+			SessionAt:     c.joinedAt,
+			TopRank:       rk,
+			TopLabel:      topRankBadgeLabel(rk),
+			HasPendingReq:   pendingMap[strings.ToLower(c.username)],
+			CanManageAdmins: h.canUserManageAdmins(c.username, c.role) && c.role != "founder",
 		})
 	}
 	sort.SliceStable(users, func(i, j int) bool {
@@ -2714,20 +3056,25 @@ func (h *Hub) readPump(c *Client) {
 			}
 			role := h.resolveRole(p.StaffSecret)
 			// Adminii nu pot fi blocați
-			if role != "admin" {
+			if !isAdminOrAbove(role) {
 				if banned, info := h.isBanned(name, c.ip); banned {
 					c.sendEvent("auth_error", map[string]string{"message": "Acces restricționat (BLOCAT): " + info})
 					continue
 				}
 			}
-			if h.isNameTaken(name, c.id) {
-				c.sendEvent("auth_error", map[string]string{"message": "Acest nume este deja activ în chat."})
-				continue
+			if existing := h.findClientByUsername(name); existing != nil && existing.id != c.id {
+				if existing.ip == c.ip {
+					// Reconectare după refresh de pe același dispozitiv/IP
+					_ = existing.conn.Close()
+				} else {
+					c.sendEvent("auth_error", map[string]string{"message": "Acest nume este deja activ în chat."})
+					continue
+				}
 			}
 
 			now := time.Now()
 			c.username = name
-			c.role = role
+			c.role = h.effectiveUserRole(name, role)
 			c.roomID = 1
 			c.joinedAt = now.UnixMilli()
 			c.lastTimeFlush = c.joinedAt
@@ -2749,12 +3096,13 @@ func (h *Hub) readPump(c *Client) {
 			h.mu.RUnlock()
 
 			canUp, canDown := h.getUserVaultPerms(c.username, c.role)
+			canTrUp, canTrDown := h.getUserTransferPerms(c.username, c.role)
 
 			payload := map[string]any{
 				"rooms":           rooms,
 				"currentRoomId":   c.roomID,
 				"messages":        h.recentRoomMessages(c.roomID, 0, 80),
-				"me":              UserInfo{ID: c.id, Username: c.username, Role: c.role, RoomID: c.roomID, SessionAt: c.joinedAt},
+				"me":              UserInfo{ID: c.id, Username: c.username, Role: c.role, RoomID: c.roomID, SessionAt: c.joinedAt, CanManageAdmins: h.canUserManageAdmins(c.username, c.role)},
 				"slowModeSeconds": h.getSlowMode(),
 				"hasCustomBg":     h.isBgEnabled() && h.findCustomBgFile() != "",
 				"nowPlaying":      np,
@@ -2768,24 +3116,31 @@ func (h *Hub) readPump(c *Client) {
 				"badWords":        h.getBadWordsList(),
 				"badWordHits":     h.getBadWordHits(100),
 				"transferHistory": h.getTransferHistory(),
-				"myVaultPerms":    map[string]bool{"canUpload": canUp, "canDownload": canDown},
-				"leaderboard":     h.buildLeaderboard(c.role == "admin" || c.role == "moderator"),
+				"diskUsage":       h.getDiskUsage(),
+				"myVaultPerms":    map[string]bool{"canUpload": canUp, "canDownload": canDown, "canTransferUpload": canTrUp, "canTransferDownload": canTrDown},
+				"leaderboard":     h.buildLeaderboard(isStaff(c.role)),
 			}
 			h.mu.RLock()
 			myMuteExp := h.mutedUntil[strings.ToLower(c.username)]
 			h.mu.RUnlock()
-			if myMuteExp > now.UnixMilli() && c.role != "admin" {
+			if myMuteExp > now.UnixMilli() && !isAdminOrAbove(c.role) {
 				payload["myMute"] = map[string]any{"muted": true, "expiresAt": myMuteExp}
 			}
-			if c.role == "admin" || c.role == "moderator" {
+			if isStaff(c.role) {
 				payload["preferences"] = h.getPreferences(100)
 				payload["bans"] = h.getActiveBans()
 				payload["mutes"] = h.getActiveMutes()
 				payload["userPermissions"] = h.getAllUserPermissions()
+				payload["accessRequests"] = h.getAccessRequests()
 			}
-			if c.role == "admin" {
+			if isAdminOrAbove(c.role) || h.canUserManageAdmins(c.username, c.role) {
 				payload["staffKeys"] = h.getStaffListSanitized()
+			}
+			if isAdminOrAbove(c.role) {
 				payload["loginLogs"] = h.getLoginLogs(200)
+			}
+			if c.role == "founder" {
+				payload["adminManagers"] = h.getAdminManagersList()
 			}
 
 			c.sendEvent("history", payload)
@@ -2800,10 +3155,10 @@ func (h *Hub) readPump(c *Client) {
 				continue
 			}
 			h.flushClientOnlineTime(c)
-			c.sendEvent("leaderboard_update", h.buildLeaderboard(c.role == "admin" || c.role == "moderator"))
+			c.sendEvent("leaderboard_update", h.buildLeaderboard(isStaff(c.role)))
 
 		case "set_auto_track":
-			if c.role != "admin" && c.role != "moderator" {
+			if !isStaff(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii și Moderatorii pot seta fișierul automat .txt."})
 				continue
 			}
@@ -2835,7 +3190,7 @@ func (h *Hub) readPump(c *Client) {
 			h.broadcast("auto_track_config", map[string]any{"interval": sec, "filePath": curFP})
 
 		case "add_custom_link":
-			if c.role != "admin" {
+			if !isAdminOrAbove(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminul poate adăuga linkuri."})
 				continue
 			}
@@ -2857,7 +3212,7 @@ func (h *Hub) readPump(c *Client) {
 			h.broadcast("custom_links_update", h.getCustomLinks())
 
 		case "remove_custom_link":
-			if c.role != "admin" {
+			if !isAdminOrAbove(c.role) {
 				continue
 			}
 			var p struct {
@@ -2870,7 +3225,7 @@ func (h *Hub) readPump(c *Client) {
 			}
 
 		case "add_symbol":
-			if c.role != "admin" && c.role != "moderator" {
+			if !isStaff(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii și Moderatorii pot adăuga/elimina emoji sau emoticoane."})
 				continue
 			}
@@ -2896,7 +3251,7 @@ func (h *Hub) readPump(c *Client) {
 			h.broadcast("symbols_update", h.getSymbols())
 
 		case "remove_symbol":
-			if c.role != "admin" && c.role != "moderator" {
+			if !isStaff(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii și Moderatorii pot elimina emoji sau emoticoane."})
 				continue
 			}
@@ -2910,7 +3265,7 @@ func (h *Hub) readPump(c *Client) {
 			}
 
 		case "delete_top_entry":
-			if c.role != "admin" && c.role != "moderator" {
+			if !isStaff(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii și Moderatorii pot șterge intrări din top."})
 				continue
 			}
@@ -2935,7 +3290,7 @@ func (h *Hub) readPump(c *Client) {
 			h.broadcastUsers()
 
 		case "clear_top_week":
-			if c.role != "admin" && c.role != "moderator" {
+			if !isStaff(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii și Moderatorii pot șterge topurile."})
 				continue
 			}
@@ -2946,7 +3301,7 @@ func (h *Hub) readPump(c *Client) {
 			wKey := strings.TrimSpace(p.WeekKey)
 			if wKey == "all" {
 				minDays := 30
-				if c.role == "admin" {
+				if isAdminOrAbove(c.role) {
 					minDays = 14
 				}
 				cutoff := time.Now().AddDate(0, 0, -minDays).Format("2006-01-02")
@@ -2968,8 +3323,66 @@ func (h *Hub) readPump(c *Client) {
 			h.broadcastLeaderboard()
 			h.broadcastUsers()
 
+		case "founder_purge_storage":
+			if c.role != "founder" {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Fondatorul poate curăța complet spațiul de stocare."})
+				continue
+			}
+			var p struct {
+				Channel string `json:"channel"` // "transfer_10gb", "vault_5gb", "all"
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			purgeDir := func(dir string) {
+				entries, _ := os.ReadDir(dir)
+				for _, e := range entries {
+					_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+				}
+			}
+			switch p.Channel {
+			case "transfer_10gb":
+				purgeDir(h.transfersDir)
+				_, _ = h.db.Exec(`DELETE FROM transfer_history WHERE channel = 'transfer_10gb'`)
+			case "vault_5gb":
+				purgeDir(h.vaultDir)
+				_, _ = h.db.Exec(`DELETE FROM transfer_history WHERE channel = 'vault_5gb'`)
+			case "all":
+				purgeDir(h.transfersDir)
+				purgeDir(h.vaultDir)
+				_, _ = h.db.Exec(`DELETE FROM transfer_history`)
+			}
+			h.recordStaffAction(c.username, c.role, "founder_purge_storage", p.Channel, "Curățare spațiu disc")
+			h.broadcast("transfer_history_update", h.getTransferHistory())
+			h.broadcast("disk_usage_update", h.getDiskUsage())
+
+		case "set_listener_role":
+			if !isStaff(c.role) {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Staff-ul poate acorda sau scoate gradul de Ascultător."})
+				continue
+			}
+			var p struct {
+				Username string `json:"username"`
+				Grant    bool   `json:"grant"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			target := cleanUsername(p.Username)
+			if target == "" {
+				continue
+			}
+			if p.Grant {
+				_, _ = h.db.Exec(`INSERT OR REPLACE INTO manual_listeners (username, granted_by, created_at) VALUES (?, ?, ?)`, target, c.username, time.Now().UnixMilli())
+				h.recordStaffAction(c.username, c.role, "grant_listener", target, "Acordat grad Ascultător")
+			} else {
+				_, _ = h.db.Exec(`DELETE FROM manual_listeners WHERE LOWER(username) = LOWER(?)`, target)
+				h.recordStaffAction(c.username, c.role, "revoke_listener", target, "Scos grad Ascultător")
+			}
+			if tc := h.findClientByUsername(target); tc != nil && (tc.role == "user" || tc.role == "listener") {
+				tc.role = h.effectiveUserRole(tc.username, "user")
+				tc.sendEvent("role_update", map[string]string{"role": tc.role})
+			}
+			h.broadcastUsers()
+
 		case "delete_transfer_entry":
-			if c.role != "admin" {
+			if !isAdminOrAbove(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii pot elimina din istoricul de transferuri sau șterge conținutul."})
 				continue
 			}
@@ -2989,43 +3402,178 @@ func (h *Hub) readPump(c *Client) {
 				}
 				_, _ = h.db.Exec(`DELETE FROM transfer_history WHERE id = ?`, p.ID)
 				h.broadcast("transfer_history_update", h.getTransferHistory())
+				h.broadcast("disk_usage_update", h.getDiskUsage())
 			}
 
 		case "set_user_permission":
-			if c.role != "admin" {
-				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminul poate modifica permisiunile de încărcare/descărcare."})
+			if !isStaff(c.role) {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii și Moderatorii pot modifica permisiunile de fișiere/transfer."})
 				continue
 			}
 			var p struct {
-				Username    string `json:"username"`
-				CanUpload   bool   `json:"canUpload"`
-				CanDownload bool   `json:"canDownload"`
+				Username            string `json:"username"`
+				CanUpload           *bool  `json:"canUpload"`
+				CanDownload         *bool  `json:"canDownload"`
+				CanTransferUpload   *bool  `json:"canTransferUpload"`
+				CanTransferDownload *bool  `json:"canTransferDownload"`
 			}
 			_ = json.Unmarshal(ev.Data, &p)
 			target := cleanUsername(p.Username)
 			if target == "" {
 				continue
 			}
-			upInt := 0
-			if p.CanUpload {
-				upInt = 1
+			if h.isAdminUsername(target) {
+				c.sendEvent("chat_error", map[string]string{"message": "Drepturile Adminilor nu pot fi modificate sau revocate."})
+				continue
 			}
-			downInt := 0
-			if p.CanDownload {
-				downInt = 1
+			if c.role == "moderator" && h.isModeratorUsername(target) {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii pot modifica sau revoca drepturile unui Moderator."})
+				continue
+			}
+
+			tRole := "user"
+			if h.isModeratorUsername(target) {
+				tRole = "moderator"
+			}
+			curUp, curDown := h.getUserVaultPerms(target, tRole)
+			curTrUp, curTrDown := h.getUserTransferPerms(target, tRole)
+			if p.CanUpload != nil {
+				curUp = *p.CanUpload
+			}
+			if p.CanDownload != nil {
+				curDown = *p.CanDownload
+			}
+			if p.CanTransferUpload != nil {
+				curTrUp = *p.CanTransferUpload
+			}
+			if p.CanTransferDownload != nil {
+				curTrDown = *p.CanTransferDownload
+			}
+			b2i := func(b bool) int {
+				if b {
+					return 1
+				}
+				return 0
 			}
 			_, _ = h.db.Exec(`
-				INSERT INTO user_permissions (username, can_upload, can_download) VALUES (?, ?, ?)
-				ON CONFLICT(username) DO UPDATE SET can_upload = excluded.can_upload, can_download = excluded.can_download
-			`, target, upInt, downInt)
+				INSERT INTO user_permissions (username, can_upload, can_download, can_transfer_upload, can_transfer_download)
+				VALUES (?, ?, ?, ?, ?)
+				ON CONFLICT(username) DO UPDATE SET
+					can_upload = excluded.can_upload,
+					can_download = excluded.can_download,
+					can_transfer_upload = excluded.can_transfer_upload,
+					can_transfer_download = excluded.can_transfer_download
+			`, target, b2i(curUp), b2i(curDown), b2i(curTrUp), b2i(curTrDown))
 
+			h.recordStaffAction(c.username, c.role, "set_file_permission", target,
+				fmt.Sprintf("Dosare(Up:%v,Down:%v) Transfer(Up:%v,Down:%v)", curUp, curDown, curTrUp, curTrDown))
 			h.broadcastToStaff("permissions_update", h.getAllUserPermissions())
 			if tc := h.findClientByUsername(target); tc != nil {
 				tc.sendEvent("my_vault_perms", map[string]bool{
-					"canUpload":   p.CanUpload || tc.role == "admin",
-					"canDownload": p.CanDownload || tc.role == "admin",
+					"canUpload":           curUp || isAdminOrAbove(tc.role),
+					"canDownload":         curDown || isAdminOrAbove(tc.role),
+					"canTransferUpload":   curTrUp || isAdminOrAbove(tc.role),
+					"canTransferDownload": curTrDown || isAdminOrAbove(tc.role),
 				})
 			}
+
+		case "request_access":
+			if c.username == "" {
+				continue
+			}
+			var p struct {
+				ReqType string `json:"reqType"`
+				Note    string `json:"note"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			rType := strings.TrimSpace(p.ReqType)
+			if rType != "vault_10gb" && rType != "transfer_10gb" && rType != "help" {
+				rType = "vault_10gb"
+			}
+			note := cleanText(p.Note)
+			// Evităm duplicatele pentru același user și același tip
+			_, _ = h.db.Exec(`DELETE FROM access_requests WHERE LOWER(username) = LOWER(?) AND req_type = ?`, c.username, rType)
+			_, _ = h.db.Exec(`INSERT INTO access_requests (username, req_type, note, created_at) VALUES (?, ?, ?, ?)`,
+				c.username, rType, note, time.Now().UnixMilli())
+			h.broadcastToStaff("access_requests_update", h.getAccessRequests())
+			h.broadcastUsers()
+			c.sendEvent("system_notice", map[string]any{
+				"room_id": c.roomID,
+				"text":    "🙋 Solicitarea ta a fost trimisă către Admini și Moderatori.",
+			})
+
+		case "resolve_access_request":
+			if !isStaff(c.role) {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii și Moderatorii pot aproba sau respinge solicitările."})
+				continue
+			}
+			var p struct {
+				ID      int64 `json:"id"`
+				Approve bool  `json:"approve"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			if p.ID <= 0 {
+				continue
+			}
+			var targetUser, rType string
+			err := h.db.QueryRow(`SELECT username, req_type FROM access_requests WHERE id = ?`, p.ID).Scan(&targetUser, &rType)
+			if err != nil {
+				continue
+			}
+			_, _ = h.db.Exec(`DELETE FROM access_requests WHERE id = ?`, p.ID)
+
+			if p.Approve && targetUser != "" {
+				tRole := "user"
+				if h.isModeratorUsername(targetUser) {
+					tRole = "moderator"
+				}
+				curUp, curDown := h.getUserVaultPerms(targetUser, tRole)
+				curTrUp, curTrDown := h.getUserTransferPerms(targetUser, tRole)
+				if rType == "transfer_10gb" {
+					curTrUp, curTrDown = true, true
+				} else if rType == "vault_10gb" {
+					curUp, curDown = true, true
+				}
+				b2i := func(b bool) int {
+					if b {
+						return 1
+					}
+					return 0
+				}
+				_, _ = h.db.Exec(`
+					INSERT INTO user_permissions (username, can_upload, can_download, can_transfer_upload, can_transfer_download)
+					VALUES (?, ?, ?, ?, ?)
+					ON CONFLICT(username) DO UPDATE SET
+						can_upload = excluded.can_upload,
+						can_download = excluded.can_download,
+						can_transfer_upload = excluded.can_transfer_upload,
+						can_transfer_download = excluded.can_transfer_download
+				`, targetUser, b2i(curUp), b2i(curDown), b2i(curTrUp), b2i(curTrDown))
+				h.recordStaffAction(c.username, c.role, "approve_access", targetUser, rType)
+				h.broadcastToStaff("permissions_update", h.getAllUserPermissions())
+				if tc := h.findClientByUsername(targetUser); tc != nil {
+					tc.sendEvent("my_vault_perms", map[string]bool{
+						"canUpload":           curUp || isAdminOrAbove(tc.role),
+						"canDownload":         curDown || isAdminOrAbove(tc.role),
+						"canTransferUpload":   curTrUp || isAdminOrAbove(tc.role),
+						"canTransferDownload": curTrDown || isAdminOrAbove(tc.role),
+					})
+					tc.sendEvent("system_notice", map[string]any{
+						"room_id": tc.roomID,
+						"text":    "✅ " + c.username + " ți-a aprobat solicitarea (" + rType + ")!",
+					})
+				}
+			} else {
+				h.recordStaffAction(c.username, c.role, "reject_access", targetUser, rType)
+				if tc := h.findClientByUsername(targetUser); tc != nil {
+					tc.sendEvent("system_notice", map[string]any{
+						"room_id": tc.roomID,
+						"text":    "❌ Solicitarea ta (" + rType + ") a fost respinsă de " + c.username + ".",
+					})
+				}
+			}
+			h.broadcastToStaff("access_requests_update", h.getAccessRequests())
+			h.broadcastUsers()
 
 		case "switch_room":
 			if c.username == "" {
@@ -3048,7 +3596,7 @@ func (h *Hub) readPump(c *Client) {
 			h.broadcastUsers()
 
 		case "create_room":
-			if c.role != "admin" {
+			if !isAdminOrAbove(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminul poate crea camere."})
 				continue
 			}
@@ -3075,7 +3623,7 @@ func (h *Hub) readPump(c *Client) {
 			h.pushRoomsToAll()
 
 		case "delete_room":
-			if c.role != "admin" {
+			if !isAdminOrAbove(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminul poate șterge camere."})
 				continue
 			}
@@ -3124,7 +3672,7 @@ func (h *Hub) readPump(c *Client) {
 			})
 
 		case "set_now_playing":
-			if c.role != "admin" && c.role != "moderator" {
+			if !isStaff(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii și Moderatorii pot actualiza piesa live."})
 				continue
 			}
@@ -3139,7 +3687,7 @@ func (h *Hub) readPump(c *Client) {
 			h.addSongsToHistory([]string{title}, true)
 
 		case "set_pin":
-			if c.role != "admin" {
+			if !isAdminOrAbove(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminul poate seta mesajul fixat."})
 				continue
 			}
@@ -3200,7 +3748,7 @@ func (h *Hub) readPump(c *Client) {
 			})
 
 		case "add_bad_word":
-			if c.role != "admin" && c.role != "moderator" {
+			if !isStaff(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii și Moderatorii pot adăuga cuvinte interzise."})
 				continue
 			}
@@ -3220,7 +3768,7 @@ func (h *Hub) readPump(c *Client) {
 			h.broadcastToStaff("bad_words_update", h.getBadWordsList())
 
 		case "remove_bad_word":
-			if c.role != "admin" && c.role != "moderator" {
+			if !isStaff(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii și Moderatorii pot scoate cuvinte interzise."})
 				continue
 			}
@@ -3235,7 +3783,7 @@ func (h *Hub) readPump(c *Client) {
 			h.broadcastToStaff("bad_words_update", h.getBadWordsList())
 
 		case "get_user_conversation":
-			if c.role != "admin" && c.role != "moderator" {
+			if !isStaff(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminii și Moderatorii pot inspecta conversațiile."})
 				continue
 			}
@@ -3263,7 +3811,7 @@ func (h *Hub) readPump(c *Client) {
 			})
 
 		case "refresh_admin_data":
-			if c.role == "admin" {
+			if isAdminOrAbove(c.role) {
 				c.sendEvent("admin_data", map[string]any{
 					"loginLogs":       h.getLoginLogs(200),
 					"bans":            h.getActiveBans(),
@@ -3272,6 +3820,7 @@ func (h *Hub) readPump(c *Client) {
 					"badWords":        h.getBadWordsList(),
 					"transferHistory": h.getTransferHistory(),
 					"userPermissions": h.getAllUserPermissions(),
+					"accessRequests":  h.getAccessRequests(),
 				})
 			} else if c.role == "moderator" {
 				c.sendEvent("mod_data", map[string]any{
@@ -3281,14 +3830,53 @@ func (h *Hub) readPump(c *Client) {
 					"badWords":        h.getBadWordsList(),
 					"transferHistory": h.getTransferHistory(),
 					"userPermissions": h.getAllUserPermissions(),
+					"accessRequests":  h.getAccessRequests(),
 				})
 			}
 
-		case "add_staff_key":
-			if c.role != "admin" {
-				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminul poate adăuga moderatori sau admini."})
+		case "set_admin_manager":
+			if c.role != "founder" {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Fondatorul poate acorda sau revoca dreptul de administrare Admini."})
 				continue
 			}
+			var p struct {
+				Username string `json:"username"`
+				Grant    bool   `json:"grant"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			target := cleanUsername(p.Username)
+			if target == "" {
+				continue
+			}
+			if p.Grant {
+				_, _ = h.db.Exec(`INSERT OR REPLACE INTO admin_managers (username, granted_by, created_at) VALUES (?, ?, ?)`, target, c.username, time.Now().UnixMilli())
+				h.recordStaffAction(c.username, c.role, "grant_admin_manager", target, "Acordat drept special Administrare Admini")
+			} else {
+				_, _ = h.db.Exec(`DELETE FROM admin_managers WHERE LOWER(username) = LOWER(?)`, target)
+				h.recordStaffAction(c.username, c.role, "revoke_admin_manager", target, "Revocat drept special Administrare Admini")
+			}
+			c.sendEvent("admin_managers_update", h.getAdminManagersList())
+			if tc := h.findClientByUsername(target); tc != nil {
+				canMgr := h.canUserManageAdmins(tc.username, tc.role)
+				tc.sendEvent("admin_manager_status", map[string]any{
+					"canManageAdmins": canMgr,
+					"staffKeys":       h.getStaffListSanitized(),
+				})
+				if p.Grant {
+					tc.sendEvent("system_notice", map[string]any{
+						"room_id": tc.roomID,
+						"text":    "🔑 Fondatorul ți-a acordat dreptul special de Administrare Admini (Delegat Admini)!",
+					})
+				} else {
+					tc.sendEvent("system_notice", map[string]any{
+						"room_id": tc.roomID,
+						"text":    "🚫 Fondatorul ți-a revocat dreptul special de Administrare Admini.",
+					})
+				}
+			}
+			h.broadcastUsers()
+
+		case "add_staff_key":
 			var p struct {
 				Role   string `json:"role"`
 				Label  string `json:"label"`
@@ -3300,6 +3888,14 @@ func (h *Hub) readPump(c *Client) {
 			label := cleanUsername(p.Label)
 			if role != "moderator" && role != "admin" {
 				c.sendEvent("chat_error", map[string]string{"message": "Rol invalid."})
+				continue
+			}
+			if role == "admin" && !h.canUserManageAdmins(c.username, c.role) {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Fondatorul (sau un Admin/Moderator delegat de Fondator) poate adăuga Admini."})
+				continue
+			}
+			if role == "moderator" && !isAdminOrAbove(c.role) && !h.canUserManageAdmins(c.username, c.role) {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Fondatorul și Adminii pot adăuga Moderatori."})
 				continue
 			}
 			if len([]rune(secret)) < 4 {
@@ -3324,14 +3920,10 @@ func (h *Hub) readPump(c *Client) {
 			}
 			h.reloadRolesFromDB()
 			h.syncConfigFile()
-			h.recordStaffAction(c.username, c.role, "staff_key_change", "", "Modificare chei staff")
+			h.recordStaffAction(c.username, c.role, "staff_key_add", label, "Rol: "+role)
 			c.sendEvent("staff_keys_update", h.getStaffListSanitized())
 
 		case "remove_staff_key":
-			if c.role != "admin" {
-				c.sendEvent("chat_error", map[string]string{"message": "Doar Adminul poate elimina moderatori sau admini."})
-				continue
-			}
 			var p struct {
 				ID string `json:"id"`
 			}
@@ -3340,18 +3932,26 @@ func (h *Hub) readPump(c *Client) {
 			if err != nil || idNum <= 0 {
 				continue
 			}
+			var targetRole, targetLabel string
+			_ = h.db.QueryRow(`SELECT role, label FROM staff_keys WHERE id = ?`, idNum).Scan(&targetRole, &targetLabel)
+			if targetRole == "admin" && !h.canUserManageAdmins(c.username, c.role) {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Fondatorul (sau un Admin/Moderator delegat de Fondator) poate șterge Admini."})
+				continue
+			}
+			if targetRole == "moderator" && !isAdminOrAbove(c.role) && !h.canUserManageAdmins(c.username, c.role) {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Fondatorul și Adminii pot șterge Moderatori."})
+				continue
+			}
 			var totalAdmins int
 			_ = h.db.QueryRow(`SELECT COUNT(*) FROM staff_keys WHERE role = 'admin'`).Scan(&totalAdmins)
-			var targetRole string
-			_ = h.db.QueryRow(`SELECT role FROM staff_keys WHERE id = ?`, idNum).Scan(&targetRole)
-			if targetRole == "admin" && totalAdmins <= 1 {
+			if targetRole == "admin" && totalAdmins <= 1 && c.role != "founder" {
 				c.sendEvent("chat_error", map[string]string{"message": "Trebuie să rămână cel puțin un Admin activ."})
 				continue
 			}
 			_, _ = h.db.Exec(`DELETE FROM staff_keys WHERE id = ?`, idNum)
 			h.reloadRolesFromDB()
 			h.syncConfigFile()
-			h.recordStaffAction(c.username, c.role, "staff_key_change", "", "Modificare chei staff")
+			h.recordStaffAction(c.username, c.role, "staff_key_remove", targetLabel, "Rol: "+targetRole)
 			c.sendEvent("staff_keys_update", h.getStaffListSanitized())
 
 		case "message":
@@ -3384,7 +3984,7 @@ func (h *Hub) readPump(c *Client) {
 			h.mu.RLock()
 			muteExp := h.mutedUntil[strings.ToLower(c.username)]
 			h.mu.RUnlock()
-			if muteExp > nowMs && c.role != "admin" {
+			if muteExp > nowMs && !isAdminOrAbove(c.role) {
 				rem := (muteExp-nowMs)/1000 + 1
 				c.sendEvent("chat_error", map[string]string{
 					"message": fmt.Sprintf("Ai primit mute. Mai așteaptă %ds.", rem),
@@ -3392,7 +3992,7 @@ func (h *Hub) readPump(c *Client) {
 				continue
 			}
 
-			if c.role == "user" && c.lastText == txt && (nowMs-c.lastMsgTime) < 3000 {
+			if (c.role == "user" || c.role == "listener") && c.lastText == txt && (nowMs-c.lastMsgTime) < 3000 {
 				c.sendEvent("chat_error", map[string]string{"message": "Nu trimite același mesaj de mai multe ori rapid."})
 				continue
 			}
@@ -3401,7 +4001,7 @@ func (h *Hub) readPump(c *Client) {
 			myTopRank := winnersMap[strings.ToLower(c.username)]
 			slow := int64(h.getSlowMode())
 			// Top 3 câștigători săptămânali au prioritate (fără slow mode)
-			if c.role == "user" && slow > 0 && myTopRank == 0 {
+			if (c.role == "user" || c.role == "listener") && slow > 0 && myTopRank == 0 {
 				elapsed := (nowMs - c.lastMsgTime) / 1000
 				if c.lastMsgTime > 0 && elapsed < slow {
 					c.sendEvent("chat_error", map[string]string{
@@ -3465,8 +4065,9 @@ func (h *Hub) readPump(c *Client) {
 				BadWords:   badJoined,
 				CreatedAt:  nowMs,
 				Deleted:    0,
-				TopRank:    myTopRank,
-				TopLabel:   topRankBadgeLabel(myTopRank),
+				TopRank:         myTopRank,
+				TopLabel:        topRankBadgeLabel(myTopRank),
+				CanManageAdmins: h.canUserManageAdmins(c.username, c.role) && c.role != "founder",
 			}
 
 			h.broadcastToRoom(c.roomID, "message", msgObj)
@@ -3487,7 +4088,7 @@ func (h *Hub) readPump(c *Client) {
 			}
 
 		case "delete_message":
-			if c.role != "admin" && c.role != "moderator" {
+			if !isStaff(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Nu ai permisiuni de moderare."})
 				continue
 			}
@@ -3499,7 +4100,7 @@ func (h *Hub) readPump(c *Client) {
 				var rmID int64
 				var msgRole string
 				_ = h.db.QueryRow(`SELECT room_id, role FROM messages WHERE id = ?`, p.ID).Scan(&rmID, &msgRole)
-				if msgRole == "admin" && c.role != "admin" {
+				if isAdminOrAbove(msgRole) && !isAdminOrAbove(c.role) {
 					c.sendEvent("chat_error", map[string]string{"message": "Moderatorii nu pot șterge mesajele Adminilor."})
 					continue
 				}
@@ -3509,7 +4110,7 @@ func (h *Hub) readPump(c *Client) {
 			}
 
 		case "mod_action":
-			if c.role != "admin" && c.role != "moderator" {
+			if !isStaff(c.role) {
 				c.sendEvent("chat_error", map[string]string{"message": "Nu ai permisiuni de moderare."})
 				continue
 			}
@@ -3560,7 +4161,7 @@ func (h *Hub) pushRoomsToAll() {
 }
 
 func (h *Hub) handleCommand(c *Client, raw string) {
-	if c.role != "admin" && c.role != "moderator" {
+	if !isStaff(c.role) {
 		c.sendEvent("chat_error", map[string]string{"message": "Comenzile sunt doar pentru Moderatori și Admini."})
 		return
 	}
@@ -3593,7 +4194,7 @@ func (h *Hub) handleCommand(c *Client, raw string) {
 		h.executeAction(c, "kick", "username", target, "", 0, reason, 0)
 	case "ban":
 		dur := "24h"
-		if c.role == "admin" {
+		if isAdminOrAbove(c.role) {
 			dur = "perm"
 		}
 		if len(parts) >= 3 {
@@ -3624,7 +4225,7 @@ func (h *Hub) executeAction(actor *Client, action, targetType, target, duration 
 			actor.sendEvent("chat_error", map[string]string{"message": "Specifică un nume de utilizator."})
 			return
 		}
-		if actor.role != "admin" && h.isAdminUsername(target) {
+		if !isAdminOrAbove(actor.role) && h.isAdminUsername(target) {
 			actor.sendEvent("chat_error", map[string]string{"message": "Adminii nu pot primi mute sau alte restricții de la moderatori."})
 			return
 		}
@@ -3676,7 +4277,7 @@ func (h *Hub) executeAction(actor *Client, action, targetType, target, duration 
 			actor.sendEvent("chat_error", map[string]string{"message": "Utilizatorul nu este online."})
 			return
 		}
-		if tc.role == "admin" && actor.role != "admin" {
+		if isAdminOrAbove(tc.role) && !isAdminOrAbove(actor.role) {
 			actor.sendEvent("chat_error", map[string]string{"message": "Adminii nu pot primi kick sau alte restricții de la moderatori."})
 			return
 		}
@@ -3693,7 +4294,7 @@ func (h *Hub) executeAction(actor *Client, action, targetType, target, duration 
 		})
 
 	case "ban":
-		if actor.role != "admin" && actor.role != "moderator" {
+		if !isStaff(actor.role) {
 			actor.sendEvent("chat_error", map[string]string{"message": "Nu ai permisiuni de blocare."})
 			return
 		}
@@ -3701,7 +4302,7 @@ func (h *Hub) executeAction(actor *Client, action, targetType, target, duration 
 			actor.sendEvent("chat_error", map[string]string{"message": "Specifică o țintă (nume sau IP)."})
 			return
 		}
-		if actor.role != "admin" {
+		if !isAdminOrAbove(actor.role) {
 			if targetType == "ip" && h.isAdminIP(target) {
 				actor.sendEvent("chat_error", map[string]string{"message": "Adminii nu pot primi ban sau alte restricții de la moderatori."})
 				return
@@ -3716,7 +4317,7 @@ func (h *Hub) executeAction(actor *Client, action, targetType, target, duration 
 			}
 		}
 		tc := h.findClientByUsername(target)
-		if tc != nil && tc.role == "admin" && actor.role != "admin" {
+		if tc != nil && isAdminOrAbove(tc.role) && !isAdminOrAbove(actor.role) {
 			actor.sendEvent("chat_error", map[string]string{"message": "Adminii nu pot primi ban sau alte restricții de la moderatori."})
 			return
 		}
@@ -3743,7 +4344,7 @@ func (h *Hub) executeAction(actor *Client, action, targetType, target, duration 
 		h.broadcastToStaff("bans_update", h.getActiveBans())
 
 	case "unban":
-		if actor.role != "admin" {
+		if !isAdminOrAbove(actor.role) {
 			actor.sendEvent("chat_error", map[string]string{"message": "Doar Adminii pot debloca utilizatori."})
 			return
 		}
@@ -3764,7 +4365,7 @@ func (h *Hub) executeAction(actor *Client, action, targetType, target, duration 
 		})
 
 	case "slowmode":
-		if actor.role != "admin" {
+		if !isAdminOrAbove(actor.role) {
 			actor.sendEvent("chat_error", map[string]string{"message": "Doar Adminii pot seta slow mode."})
 			return
 		}
@@ -3778,7 +4379,7 @@ func (h *Hub) executeAction(actor *Client, action, targetType, target, duration 
 		})
 
 	case "clear":
-		if actor.role != "admin" {
+		if !isAdminOrAbove(actor.role) {
 			actor.sendEvent("chat_error", map[string]string{"message": "Doar Adminii pot curăța camera."})
 			return
 		}
@@ -3841,7 +4442,13 @@ button{cursor:pointer;border:none;border-radius:8px;font-weight:600;padding:6px 
 .top-l,.top-r{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
 .dot{width:9px;height:9px;border-radius:50%;background:var(--ok)}
 .badge{font-size:.67rem;padding:2px 7px;border-radius:999px;font-weight:700}
-.r-user{background:#2b3140;color:#d0d7e2}.r-moderator{background:#1c7ed6;color:#fff}.r-admin{background:var(--a);color:#fff}
+.r-founder{background:linear-gradient(90deg,#ffd43b,#ff922b);color:#1a1200;border:1px solid #fff3bf;box-shadow:0 0 10px rgba(255,212,59,0.65)}
+.r-admin{background:#ff5500;color:#fff}
+.r-moderator{background:#1c7ed6;color:#fff}
+.r-listener{background:#20c997;color:#052e22}
+.r-user{background:#343c4e;color:#d0d7e2}
+.av-img{width:22px;height:22px;border-radius:50%;object-fit:cover;vertical-align:middle;margin-right:5px;border:1px solid rgba(255,255,255,0.28);background:#1b2230;flex-shrink:0}
+.disk-bar{background:rgba(255,212,59,0.12);border:1px solid rgba(255,212,59,0.45);border-radius:8px;padding:7px 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:.78rem}
 
 .stream-bar{background:rgba(255,85,0,0.13);border-bottom:1px solid rgba(255,85,0,0.35);padding:5px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:.78rem}
 .stream-links{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
@@ -3976,6 +4583,29 @@ body.mobile-mode .picker-pop{
 body.mobile-mode .form input{font-size:16px!important;min-height:42px}
 body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
 
+
+.delegated-pill{
+  font-size:.64rem;padding:2px 7px;border-radius:999px;font-weight:800;margin-left:4px;
+  background:linear-gradient(90deg,#9775fa,#f783ac);color:#fff;border:1px solid #eebefa;
+  box-shadow:0 0 8px rgba(151,117,250,0.65);display:inline-flex;align-items:center;gap:3px
+}
+.req-pill{
+  font-size:.7rem;padding:3px 9px;border-radius:999px;font-weight:800;cursor:pointer;
+  background:linear-gradient(90deg,#ffd43b,#ff922b);color:#1a1200;border:1px solid #fff3bf;
+  animation:pulseReq .85s infinite alternate;display:inline-flex;align-items:center;gap:4px
+}
+@keyframes pulseReq{from{transform:scale(1);box-shadow:0 0 6px rgba(255,212,59,0.5)}to{transform:scale(1.06);box-shadow:0 0 16px rgba(255,146,43,0.95)}}
+.msg.tag-flash{
+  border:2px solid #39ff14!important;
+  animation:tagFlashGreen .45s ease-in-out 7;
+}
+@keyframes tagFlashGreen{
+  0%,100%{box-shadow:0 0 6px rgba(57,255,20,0.45);border-color:#39ff14}
+  50%{box-shadow:0 0 22px rgba(57,255,20,1), inset 0 0 12px rgba(57,255,20,0.28);border-color:#b2ff59}
+}
+.long-press-target{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;cursor:pointer}
+.long-press-target.pressing{outline:2px solid #39ff14;border-radius:6px;background:rgba(57,255,20,0.12)!important}
+
 </style>
 </head>
 <body>
@@ -4010,6 +4640,8 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
         <span class="dot"></span>
         <strong>Haimana Radio</strong>
         <span id="myBadge" class="badge r-user">Ascultător</span>
+        <span id="myDelegatedBadge" class="delegated-pill hidden">🔑 Delegat Admini</span>
+        <button id="staffReqPill" class="req-pill hidden" type="button" title="Click pentru a merge direct la persoana care solicită aprobare"></button>
         <span id="curRoomLabel" class="badge r-moderator">General Radio</span>
         <span id="wsStatusPill" class="ws-pill">Conectat</span>
       </div>
@@ -4020,12 +4652,14 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
         <button id="openPrefsBtn" class="btn-g hidden desk-menu-btn" type="button">⭐ Preferințe</button>
         <button id="openSongsBtn" class="btn-g desk-menu-btn" type="button">📜 Istoric 100 Piese</button>
         <button id="openTransferBtn" class="btn-g desk-menu-btn" type="button">📦 Transfer 10GB & Istoric</button>
-        <button id="openVaultBtn" class="btn-g desk-menu-btn" type="button">🗄️ Dosare/Fișiere 5GB</button>
+        <button id="openVaultBtn" class="btn-g desk-menu-btn" type="button">🗄️ Dosare/Fișiere 10GB</button>
         <button id="openBadInvBtn" class="btn-g hidden desk-menu-btn" type="button">🚨 Inventar Limbaj</button>
         <button id="openAdminWinBtn" class="btn-p hidden desk-menu-btn" type="button">🛡️ Logări & Blocări Admin</button>
         <button id="openAuditPageBtn" class="btn-p hidden desk-menu-btn" type="button">📊 Jurnal Staff (6 luni)</button>
         <button id="bUsers" class="btn-g" type="button">👥 Online</button>
         <button id="bStaff" class="btn-g hidden" type="button">⚙️ Staff</button>
+        <input id="avatarFileInput" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" />
+        <button id="openAvatarBtn" class="btn-g btn-xs desk-menu-btn" type="button" title="Schimbă poza de profil">🖼️ Avatar</button>
         <button id="mobMenuBtn" class="btn-p mob-only" type="button">☰ Meniu</button>
         <button id="toggleMobModeBtn" class="btn-g btn-xs" type="button" title="Comută între Mod Mobil și Desktop">📱 Mobil</button>
         <button id="logoutBtn" class="btn-g desk-menu-btn" type="button">Ieși</button>
@@ -4042,12 +4676,13 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
       <button id="mBtnDedications" class="btn-g" type="button">🎵 Dedicații</button>
       <button id="mBtnSongs" class="btn-g" type="button">📜 Istoric 100 Piese</button>
       <button id="mBtnTransfer" class="btn-g" type="button">📦 Transfer 10GB & Istoric</button>
-      <button id="mBtnVault" class="btn-g" type="button">🗄️ Dosare/Fișiere 5GB</button>
+      <button id="mBtnVault" class="btn-g" type="button">🗄️ Dosare/Fișiere 10GB</button>
       <button id="mBtnPrefs" class="btn-g hidden" type="button">⭐ Preferințe</button>
       <button id="mBtnBadInv" class="btn-g hidden" type="button">🚨 Inventar Limbaj</button>
       <button id="mBtnAdminWin" class="btn-p hidden" type="button">🛡️ Logări & Blocări Admin</button>
       <button id="mBtnAudit" class="btn-p hidden" type="button">📊 Jurnal Staff (6 luni)</button>
       <a href="http://haimanaradio.go.ro/" target="_blank" rel="noopener" class="btn-g" style="text-decoration:none;padding:9px 11px;border-radius:8px;font-size:.84rem;font-weight:600">🌐 Sait Haimana Radio</a>
+      <button id="mBtnAvatar" class="btn-g" type="button">🖼️ Poză Profil (Avatar)</button>
       <button id="mBtnLogout" class="btn-d" type="button">🚪 Ieși din chat</button>
     </div>
 
@@ -4188,6 +4823,10 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
           <button id="kickBtn" class="btn-d btn-xs" type="button">Kick</button>
         </div>
         <div id="activeMutesBox" style="margin-bottom:6px"></div>
+        <div class="row">
+          <button id="grantListenerBtn" class="btn-ok btn-xs" style="flex:1" type="button">🎧 Acordă Ascultător</button>
+          <button id="revokeListenerBtn" class="btn-g btn-xs" style="flex:1" type="button">👤 Scoate Ascultător</button>
+        </div>
 
         <h4>Blocare utilizator</h4>
         <div class="row" style="flex-wrap:wrap">
@@ -4249,11 +4888,14 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
             <button id="bgRemoveBtn" class="btn-d btn-xs" style="flex:1" type="button">🗑️ Scoate</button>
           </div>
 
+        </div>
+
+        <div id="staffKeysManagerBox" class="hidden">
           <h4>👥 Moderatori & Admini</h4>
           <div class="row">
             <select id="newStaffRole" style="width:96px;padding:5px;font-size:.74rem">
               <option value="moderator">Moderator</option>
-              <option value="admin">Admin</option>
+              <option id="optRoleAdmin" value="admin">Admin</option>
             </select>
             <input id="newStaffLabel" type="text" maxlength="24" placeholder="Etichetă" style="padding:5px;font-size:.74rem" />
           </div>
@@ -4262,6 +4904,16 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
             <button id="addStaffBtn" class="btn-ok btn-xs" type="button">Adaugă</button>
           </div>
           <div id="staffKeysList"></div>
+        </div>
+
+        <div id="founderDelegateBox" class="hidden">
+          <h4>👑 Delegare Drept Admini (Doar Fondator)</h4>
+          <div class="hint" style="margin-bottom:5px">Alege cui (Admin sau Moderator) îi dai dreptul special de a adăuga/șterge Admini:</div>
+          <div class="row">
+            <button id="grantAdmMgrBtn" class="btn-ok btn-xs" style="flex:1" type="button">🔑 Acordă Drept Admini</button>
+            <button id="revokeAdmMgrBtn" class="btn-d btn-xs" style="flex:1" type="button">🚫 Revocă Drept</button>
+          </div>
+          <div id="adminManagersList"></div>
         </div>
       </aside>
     </div>
@@ -4299,7 +4951,72 @@ let customLinks = [];
 let symbols = [];
 let transferHistory = [];
 let userPermissions = [];
-let myVaultPerms = {canUpload: false, canDownload: false};
+let myVaultPerms = {canUpload: false, canDownload: false, canTransferUpload: true, canTransferDownload: true};
+let accessRequests = [];
+
+function renderStaffReqPill(){
+  const pill = document.getElementById('staffReqPill');
+  if(!pill) return;
+  if(!canMod() || !accessRequests || accessRequests.length === 0){
+    pill.classList.add('hidden');
+    return;
+  }
+  const latest = accessRequests[0];
+  const cnt = accessRequests.length;
+  pill.textContent = '🔔 ' + (cnt > 1 ? '(' + cnt + ') ' : '') + 'Solicitare: ' + latest.username;
+  pill.classList.remove('hidden');
+  pill.onclick = () => {
+    tInput.value = latest.username;
+    document.getElementById('openVaultBtn').click();
+  };
+}
+
+function attachLongPressTag(el, username){
+  if(!el || !username) return;
+  el.classList.add('long-press-target');
+  let timer = null;
+  let fired = false;
+
+  const start = () => {
+    fired = false;
+    el.classList.add('pressing');
+    timer = setTimeout(() => {
+      fired = true;
+      el.classList.remove('pressing');
+      const tag = '@' + username;
+      if(navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(tag).catch(() => {});
+      }
+      const cur = mInput.value.trim();
+      if(!cur.toLowerCase().includes(tag.toLowerCase())){
+        mInput.value = (cur ? cur + ' ' : '') + tag + ' ';
+      }
+      mInput.focus();
+      showAlert('🏷️ Ai etichetat pe ' + tag + ' (copiat automat în mesaj).');
+      if(isMobileLayout()) closeAllDrawers();
+    }, 2000);
+  };
+  const cancel = () => {
+    if(timer){ clearTimeout(timer); timer = null; }
+    el.classList.remove('pressing');
+  };
+
+  el.addEventListener('mousedown', start);
+  el.addEventListener('mouseup', cancel);
+  el.addEventListener('mouseleave', cancel);
+  el.addEventListener('touchstart', start, {passive: true});
+  el.addEventListener('touchend', cancel);
+  el.addEventListener('touchcancel', cancel);
+  el.addEventListener('touchmove', cancel);
+  el.addEventListener('contextmenu', (e) => { if(timer || fired) e.preventDefault(); });
+  el.addEventListener('click', (e) => {
+    if(fired){
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      fired = false;
+    }
+  }, true);
+}
 let autoTrackSec = 1;
 let symDeleteMode = false;
 let reconnectTimer = null;
@@ -4446,8 +5163,74 @@ function topBadgeHtml(rank, label){
   const txt = label || (rank===1?'👑 TOP 1':rank===2?'🥈 TOP 2':'🥉 TOP 3');
   return '<span class="top-pill top-' + rank + '">' + escapeHtml(txt) + '</span>';
 }
-function rLabel(r){return r==='admin'?'Admin':r==='moderator'?'Moderator':'Ascultător';}
-function canMod(){return me && (me.role==='admin' || me.role==='moderator');}
+function isFounder(){return !!(me && me.role==='founder');}
+function canManageAdmins(){return !!(me && (me.role==='founder' || me.can_manage_admins));}
+let adminManagers = [];
+
+function syncStaffKeysVisibility(){
+  const box = document.getElementById('staffKeysManagerBox');
+  const optAdm = document.getElementById('optRoleAdmin');
+  const myDel = document.getElementById('myDelegatedBadge');
+  const fBox = document.getElementById('founderDelegateBox');
+  if(box) box.classList.toggle('hidden', !(isAdmin() || canManageAdmins()));
+  if(optAdm) optAdm.disabled = !canManageAdmins();
+  if(optAdm && !canManageAdmins()){
+    const sel = document.getElementById('newStaffRole');
+    if(sel && sel.value === 'admin') sel.value = 'moderator';
+  }
+  if(myDel) myDel.classList.toggle('hidden', !(me && me.can_manage_admins && !isFounder()));
+  if(fBox) fBox.classList.toggle('hidden', !isFounder());
+}
+
+function renderAdminManagers(){
+  const box = document.getElementById('adminManagersList');
+  if(!box) return;
+  box.innerHTML = '';
+  if(!adminManagers || adminManagers.length === 0){
+    box.innerHTML = '<div class="hint">Niciun Admin/Moderator delegat încă.</div>';
+    return;
+  }
+  adminManagers.forEach(u => {
+    const row = document.createElement('div');
+    row.className = 'card-item';
+    row.style.display = 'flex';
+    row.style.justifyContent = 'space-between';
+    row.style.alignItems = 'center';
+    row.style.marginBottom = '4px';
+    row.innerHTML = '<span>🔑 <strong>' + escapeHtml(u) + '</strong> <span class="delegated-pill">Delegat Admini</span></span>';
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn-d btn-xs';
+    b.textContent = '✕';
+    b.onclick = () => send('set_admin_manager', {username: u, grant: false});
+    row.appendChild(b);
+    box.appendChild(row);
+  });
+}
+function isAdmin(){return !!(me && (me.role==='founder' || me.role==='admin'));}
+function canMod(){return !!(me && (me.role==='founder' || me.role==='admin' || me.role==='moderator'));}
+function rLabel(r){
+  if(r==='founder') return '👑 Fondator';
+  if(r==='admin') return '🛡️ Admin';
+  if(r==='moderator') return '⚔️ Moderator';
+  if(r==='listener') return '🎧 Ascultător';
+  return '👤 User';
+}
+let avatarCacheBust = {};
+let diskUsage = {transferBytes: 0, vaultBytes: 0, totalBytes: 0};
+function avatarUrl(username){
+  const k = String(username || '').toLowerCase();
+  const ts = avatarCacheBust[k] || 1;
+  return '/api/avatar?u=' + encodeURIComponent(username || '') + '&t=' + ts;
+}
+function makeAvatarImg(username){
+  const img = document.createElement('img');
+  img.className = 'av-img';
+  img.alt = '';
+  img.src = avatarUrl(username);
+  img.onerror = function(){ this.style.display = 'none'; };
+  return img;
+}
 function fTime(ts){return new Date(ts).toLocaleTimeString('ro-RO',{hour:'2-digit',minute:'2-digit'});}
 function fDateTime(ts){return new Date(ts).toLocaleString('ro-RO');}
 function fmtSize(b){
@@ -4551,31 +5334,44 @@ window.addEventListener('online', () => {
   }
 });
 
-connectWS(!!params.get('username'));
+let savedSession = null;
+try { savedSession = JSON.parse(localStorage.getItem('haimana_session') || 'null'); } catch(_) { savedSession = null; }
+
 if(params.get('username')){
   uInput.value = params.get('username');
   if(params.get('staffSecret')) sInput.value = params.get('staffSecret');
   lastSecretUsed = sInput.value.trim();
+  connectWS(true);
+} else if(savedSession && savedSession.active && savedSession.username){
+  uInput.value = savedSession.username;
+  sInput.value = savedSession.staffSecret || '';
+  lastSecretUsed = sInput.value.trim();
+  connectWS(true);
+} else {
+  connectWS(false);
 }
 
 loginForm.onsubmit = (e) => {
   e.preventDefault();
   lErr.textContent = '';
   lastSecretUsed = sInput.value.trim();
-  localStorage.setItem('haimana_name', uInput.value.trim());
-  // Pornește automat playerul de muzică imediat la click pe Intră în chat (permis de browser)
+  const uname = uInput.value.trim();
+  localStorage.setItem('haimana_name', uname);
+  localStorage.setItem('haimana_session', JSON.stringify({username: uname, staffSecret: lastSecretUsed, active: true}));
   if(audioEl.paused){
     loadStreamCandidate(streamIdx, true);
   }
   if(!ws || ws.readyState !== WebSocket.OPEN){
     connectWS(true);
   } else {
-    send('join', {username: uInput.value.trim(), staffSecret: sInput.value});
+    send('join', {username: uname, staffSecret: sInput.value});
   }
 };
 
 document.getElementById('logoutBtn').onclick = () => {
   me = null;
+  localStorage.removeItem('haimana_session');
+  if(ws){ try{ ws.close(); } catch(_){} }
   chatBox.classList.add('hidden');
   loginBox.classList.remove('hidden');
 };
@@ -4595,7 +5391,7 @@ function renderCustomLinks(){
     a.rel = 'noopener';
     a.textContent = '🔗 ' + l.title;
     wrap.appendChild(a);
-    if(me && me.role === 'admin'){
+    if(isAdmin()){
       const del = document.createElement('button');
       del.type = 'button';
       del.className = 'btn-d btn-xs';
@@ -4817,7 +5613,7 @@ function renderRooms(){
     } else if(r.access_type === 'staff'){
       const t = document.createElement('span'); t.className = 'room-tag'; t.textContent = 'MOD+ADM'; rightSpan.appendChild(t);
     }
-    if(me && me.role === 'admin' && !r.is_system){
+    if(isAdmin() && !r.is_system){
       const del = document.createElement('span');
       del.className = 'room-tag';
       del.textContent = '✕';
@@ -4851,11 +5647,16 @@ document.getElementById('createRoomBtn').onclick = () => {
   document.getElementById('newRoomName').value = '';
 };
 
-function renderMsg(m){
+function renderMsg(m, isLive){
   const d = document.createElement('div');
+  const hasAnyTag = !m.deleted && /@[a-zA-Z0-9_.\-]{2,24}/.test(m.text || '');
   const isMention = me && !m.deleted && m.text.toLowerCase().includes('@' + me.username.toLowerCase());
   d.className = 'msg' + (isMention ? ' mention' : '') + (m.top_rank ? ' vip-top' : '') + (canMod() && m.has_bad_word ? ' badhit' : '');
   d.dataset.id = m.id;
+  if(isLive && hasAnyTag){
+    d.classList.add('tag-flash');
+    setTimeout(() => d.classList.remove('tag-flash'), 3100);
+  }
 
   if(m.reply_text){
     const rb = document.createElement('div');
@@ -4870,10 +5671,18 @@ function renderMsg(m){
   const a = document.createElement('span');
   a.className = 'm-auth';
   a.textContent = m.username;
+  a.title = 'Ține apăsat 2 secunde pentru @tag';
+  attachLongPressTag(a, m.username);
   const b = document.createElement('span');
   b.className = 'badge r-' + m.role;
   b.textContent = rLabel(m.role);
-  l.append(a, b);
+  l.style.display='flex'; l.style.alignItems='center'; l.style.flexWrap='wrap'; l.append(makeAvatarImg(m.username), a, b);
+  if(m.can_manage_admins){
+    const dp = document.createElement('span');
+    dp.className = 'delegated-pill';
+    dp.textContent = '🔑 Delegat Admini';
+    l.appendChild(dp);
+  }
   if(m.top_rank){
     const tp = document.createElement('span');
     tp.className = 'top-pill top-' + m.top_rank;
@@ -4908,7 +5717,7 @@ function renderMsg(m){
     };
     r.appendChild(repBtn);
   }
-  const canDeleteThis = !m.deleted && ((me && me.role === 'admin') || (me && me.role === 'moderator' && m.role !== 'admin'));
+  const canDeleteThis = !m.deleted && ((isAdmin()) || (me && me.role === 'moderator' && m.role !== 'admin'));
   if(canDeleteThis){
     const db = document.createElement('button');
     db.type = 'button';
@@ -5066,8 +5875,8 @@ document.getElementById('closeMobMenuBtn').onclick = () => mobMenuPop.classList.
 function syncMobileMenuVisibility(){
   document.getElementById('mBtnPrefs').classList.toggle('hidden', !canMod());
   document.getElementById('mBtnBadInv').classList.toggle('hidden', !canMod());
-  document.getElementById('mBtnAdminWin').classList.toggle('hidden', !(me && me.role === 'admin'));
-  document.getElementById('mBtnAudit').classList.toggle('hidden', !(me && me.role === 'admin'));
+  document.getElementById('mBtnAdminWin').classList.toggle('hidden', !(isAdmin()));
+  document.getElementById('mBtnAudit').classList.toggle('hidden', !(isAdmin()));
 }
 
 document.getElementById('mBtnLeaderboard').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openLeaderboardBtn').click(); };
@@ -5104,7 +5913,7 @@ function updateMuteBanner(){
   const cd = document.getElementById('muteCountdown');
   if(!ban || !cd) return;
   const rem = Math.ceil((myMuteExpiresAt - Date.now()) / 1000);
-  if(myMuteExpiresAt > 0 && rem > 0 && (!me || me.role !== 'admin')){
+  if(myMuteExpiresAt > 0 && rem > 0 && !isAdmin()){
     const m = Math.floor(rem / 60);
     const s = rem % 60;
     cd.textContent = (m > 0 ? m + 'm ' : '') + s + 's';
@@ -5274,15 +6083,33 @@ document.getElementById('importTracksBtn').onclick = async () => {
 document.getElementById('openTransferBtn').onclick = () => {
   send('refresh_admin_data', {});
   openModal('📦 Transfer Fișiere / Dosare (până la 10 GB) & Istoric Utilizatori', (container) => {
+    const dBar = document.createElement('div');
+    dBar.className = 'disk-bar';
+    dBar.innerHTML = '<span>💾 <strong>Spațiu ocupat pe disc (Transfer):</strong> ' + fmtSize(diskUsage.transferBytes) + ' &nbsp;|&nbsp; Total stocare: ' + fmtSize(diskUsage.totalBytes) + '</span>';
+    if(isFounder()){
+      const fb = document.createElement('button');
+      fb.type = 'button';
+      fb.className = 'btn-d btn-xs';
+      fb.textContent = '🧹 Gestionează & Șterge Fișiere (Fondator)';
+      fb.onclick = openFounderStorageModal;
+      dBar.appendChild(fb);
+    }
+    container.appendChild(dBar);
+    const canTrUp = (isAdmin()) || (myVaultPerms.canTransferUpload !== false);
     const upBox = document.createElement('div');
     upBox.className = 'card-item';
-    upBox.innerHTML = '<strong>Trimite fișiere sau dosare (Max 10 GB)</strong>'
+    upBox.innerHTML = '<strong>Trimite fișiere sau dosare (Max 10 GB)</strong> — '
+      + (canTrUp ? '<span style="color:#51cf66">Acces liber activ</span>' : '<span style="color:#ff8787">Drept revocat</span> <button id="reqTrBtn" class="btn-w btn-xs" type="button">🙋 Cere redarea dreptului</button>')
       + '<div class="row" style="margin-top:6px;flex-wrap:wrap">'
-      + '<input id="trFilesInput" type="file" multiple style="flex:1;min-width:180px" />'
-      + '<input id="trFolderInput" type="file" webkitdirectory directory multiple style="flex:1;min-width:180px" />'
-      + '<button id="trSendBtn" class="btn-p" type="button">⬆️ Trimite Transfer</button>'
+      + '<input id="trFilesInput" type="file" multiple ' + (canTrUp ? '' : 'disabled') + ' style="flex:1;min-width:180px" />'
+      + '<input id="trFolderInput" type="file" webkitdirectory directory multiple ' + (canTrUp ? '' : 'disabled') + ' style="flex:1;min-width:180px" />'
+      + '<button id="trSendBtn" class="btn-p" ' + (canTrUp ? '' : 'disabled') + ' type="button">⬆️ Trimite Transfer</button>'
       + '</div><div id="trStatus" class="hint"></div>';
     container.appendChild(upBox);
+    const reqTrBtn = upBox.querySelector('#reqTrBtn');
+    if(reqTrBtn){
+      reqTrBtn.onclick = () => send('request_access', {reqType: 'transfer_10gb', note: 'Solicit redarea dreptului de Transfer 10GB'});
+    }
 
     upBox.querySelector('#trSendBtn').onclick = async () => {
       const f1 = Array.from(upBox.querySelector('#trFilesInput').files || []);
@@ -5299,7 +6126,7 @@ document.getElementById('openTransferBtn').onclick = () => {
       upBox.querySelector('#trStatus').textContent = 'Se încarcă ' + fmtSize(totalB) + '...';
       const resp = await fetch('/api/transfer/upload', {
         method: 'POST',
-        headers: {'X-Sender': me ? me.username : 'Ascultător'},
+        headers: {'X-Sender': me ? me.username : 'Ascultător', 'X-Staff-Secret': lastSecretUsed},
         body: fd
       });
       const res = await resp.json();
@@ -5335,7 +6162,7 @@ document.getElementById('openTransferBtn').onclick = () => {
       dl.textContent = '⬇️';
       td.appendChild(dl);
 
-      if(me && me.role === 'admin'){
+      if(isAdmin()){
         const delX = document.createElement('button');
         delX.type = 'button';
         delX.className = 'btn-d btn-xs';
@@ -5352,28 +6179,77 @@ document.getElementById('openTransferBtn').onclick = () => {
 
 document.getElementById('openVaultBtn').onclick = () => {
   send('refresh_admin_data', {});
-  openModal('🗄️ Dosare & Fișiere (până la 5 GB) — Control Permisiuni Admin', (container) => {
-    const canUp = (me && me.role === 'admin') || myVaultPerms.canUpload;
-    const canDown = (me && me.role === 'admin') || myVaultPerms.canDownload;
+  openModal('🗄️ Dosare & Fișiere (până la 10 GB) — Control Permisiuni Admin', (container) => {
+    const dBar = document.createElement('div');
+    dBar.className = 'disk-bar';
+    dBar.innerHTML = '<span>💾 <strong>Spațiu ocupat pe disc (Dosare):</strong> ' + fmtSize(diskUsage.vaultBytes) + ' &nbsp;|&nbsp; Total stocare: ' + fmtSize(diskUsage.totalBytes) + '</span>';
+    if(isFounder()){
+      const fb = document.createElement('button');
+      fb.type = 'button';
+      fb.className = 'btn-d btn-xs';
+      fb.textContent = '🧹 Gestionează & Șterge Fișiere (Fondator)';
+      fb.onclick = openFounderStorageModal;
+      dBar.appendChild(fb);
+    }
+    container.appendChild(dBar);
+    const canUp = (isAdmin()) || myVaultPerms.canUpload;
+    const canDown = (isAdmin()) || myVaultPerms.canDownload;
+
+    if(canMod() && accessRequests && accessRequests.length > 0){
+      const reqWrap = document.createElement('div');
+      reqWrap.className = 'card-item';
+      reqWrap.style.borderColor = 'rgba(255,212,59,0.65)';
+      reqWrap.innerHTML = '<strong style="color:#ffd43b">🔔 Solicitări în așteptare (' + accessRequests.length + ')</strong>';
+      accessRequests.forEach(rq => {
+        const rr = document.createElement('div');
+        rr.className = 'row';
+        rr.style.justifyContent = 'space-between';
+        rr.style.marginTop = '6px';
+        rr.style.flexWrap = 'wrap';
+        const lbl = rq.req_type === 'transfer_10gb' ? 'Transfer 10GB' : (rq.req_type === 'help' ? 'Ajutor' : 'Dosare/Fișiere 10GB');
+        rr.innerHTML = '<span><strong>' + escapeHtml(rq.username) + '</strong> — ' + escapeHtml(lbl) + (rq.note ? ' (' + escapeHtml(rq.note) + ')' : '') + '</span>';
+        const btns = document.createElement('div');
+        btns.style.display = 'flex';
+        btns.style.gap = '4px';
+        const bOk = document.createElement('button');
+        bOk.type = 'button';
+        bOk.className = 'btn-ok btn-xs';
+        bOk.textContent = '✅ Aprobă';
+        bOk.onclick = () => { send('resolve_access_request', {id: rq.id, approve: true}); setTimeout(() => document.getElementById('openVaultBtn').click(), 250); };
+        const bNo = document.createElement('button');
+        bNo.type = 'button';
+        bNo.className = 'btn-d btn-xs';
+        bNo.textContent = '❌ Respinge';
+        bNo.onclick = () => { send('resolve_access_request', {id: rq.id, approve: false}); setTimeout(() => document.getElementById('openVaultBtn').click(), 250); };
+        btns.append(bOk, bNo);
+        rr.appendChild(btns);
+        reqWrap.appendChild(rr);
+      });
+      container.appendChild(reqWrap);
+    }
 
     const upBox = document.createElement('div');
     upBox.className = 'card-item';
-    upBox.innerHTML = '<strong>Încarcă Dosare / Fișiere (Max 5 GB)</strong> — '
-      + (canUp ? '<span style="color:#51cf66">Ai drept de ÎNCĂRCARE</span>' : '<span style="color:#ff8787">Fără drept de încărcare (cere Adminului)</span>')
+    upBox.innerHTML = '<strong>Încarcă Dosare / Fișiere (Max 10 GB)</strong> — '
+      + (canUp ? '<span style="color:#51cf66">Ai drept de ÎNCĂRCARE</span>' : '<span style="color:#ff8787">Fără drept de încărcare</span> <button id="reqVaultBtn" class="btn-w btn-xs" type="button">🙋 Cere aprobare Admin / Moderator</button>')
       + '<div class="row" style="margin-top:6px;flex-wrap:wrap">'
       + '<input id="vFilesInput" type="file" multiple ' + (canUp ? '' : 'disabled') + ' style="flex:1;min-width:170px" />'
       + '<input id="vFolderInput" type="file" webkitdirectory directory multiple ' + (canUp ? '' : 'disabled') + ' style="flex:1;min-width:170px" />'
-      + '<button id="vUploadBtn" class="btn-ok" ' + (canUp ? '' : 'disabled') + ' type="button">⬆️ Urcă (Max 5GB)</button>'
+      + '<button id="vUploadBtn" class="btn-ok" ' + (canUp ? '' : 'disabled') + ' type="button">⬆️ Urcă (Max 10GB)</button>'
       + '</div><div id="vStatus" class="hint"></div>';
     container.appendChild(upBox);
 
+    const reqVaultBtn = upBox.querySelector('#reqVaultBtn');
+    if(reqVaultBtn){
+      reqVaultBtn.onclick = () => send('request_access', {reqType: 'vault_10gb', note: 'Solicit aprobare Dosare/Fișiere 10GB'});
+    }
     upBox.querySelector('#vUploadBtn').onclick = async () => {
       const f1 = Array.from(upBox.querySelector('#vFilesInput').files || []);
       const f2 = Array.from(upBox.querySelector('#vFolderInput').files || []);
       const all = [...f1, ...f2];
       if(all.length === 0) return;
       const totalB = all.reduce((a, b) => a + b.size, 0);
-      if(totalB > 5 * 1024 * 1024 * 1024){ showAlert('Limita este 5 GB.'); return; }
+      if(totalB > 10 * 1024 * 1024 * 1024){ showAlert('Limita este 10 GB.'); return; }
       const fd = new FormData();
       all.forEach(f => fd.append('files', f, f.webkitRelativePath || f.name));
       const resp = await fetch('/api/vault/upload', {
@@ -5386,7 +6262,7 @@ document.getElementById('openVaultBtn').onclick = () => {
     };
 
     const listTitle = document.createElement('h4');
-    listTitle.textContent = 'Conținut Dosare / Fișiere (5 GB) — ' + (canDown ? 'Descărcare activă' : 'Descărcare restricționată');
+    listTitle.textContent = 'Conținut Dosare / Fișiere (10 GB) — ' + (canDown ? 'Descărcare activă' : 'Descărcare restricționată');
     container.appendChild(listTitle);
 
     const ftbl = document.createElement('table');
@@ -5411,7 +6287,7 @@ document.getElementById('openVaultBtn').onclick = () => {
         dl.textContent = '⬇️ Descarcă';
         td.appendChild(dl);
       }
-      if(me && me.role === 'admin'){
+      if(isAdmin()){
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
         delBtn.className = 'btn-d btn-xs';
@@ -5424,49 +6300,71 @@ document.getElementById('openVaultBtn').onclick = () => {
     });
     container.appendChild(ftbl);
 
-    if(me && me.role === 'admin'){
+    if(canMod()){
       const permTitle = document.createElement('h4');
-      permTitle.textContent = '🔐 Permisiuni Utilizatori (Încărcare / Descărcare)';
+      permTitle.textContent = '🔐 Permisiuni Fișiere 10GB & Transfer 10GB (Acordă / Revocă — tot ce e sub Admin)';
       container.appendChild(permTitle);
 
       const addPermRow = document.createElement('div');
       addPermRow.className = 'row';
-      addPermRow.innerHTML = '<input id="permUserInp" type="text" placeholder="Nume utilizator..." style="max-width:200px" />'
-        + '<button id="permGrantBoth" class="btn-ok btn-xs" type="button">Adaugă + Încărcare & Descărcare</button>';
+      addPermRow.style.flexWrap = 'wrap';
+      addPermRow.innerHTML = '<input id="permUserInp" type="text" placeholder="Nume utilizator / moderator..." value="' + escapeHtml(tInput.value || '') + '" style="max-width:200px" />'
+        + '<button id="permGrantBoth" class="btn-ok btn-xs" type="button">✅ Acordă Dosare 10GB</button>'
+        + '<button id="permRevokeVault" class="btn-d btn-xs" type="button">🚫 Revocă Dosare 10GB</button>'
+        + '<button id="permRevokeTr" class="btn-d btn-xs" type="button">🚫 Revocă Transfer 10GB</button>'
+        + '<button id="permGrantTr" class="btn-ok btn-xs" type="button">✅ Acordă Transfer 10GB</button>';
       container.appendChild(addPermRow);
 
       addPermRow.querySelector('#permGrantBoth').onclick = () => {
         const u = addPermRow.querySelector('#permUserInp').value.trim();
         if(!u) return;
         send('set_user_permission', {username: u, canUpload: true, canDownload: true});
-        addPermRow.querySelector('#permUserInp').value = '';
+      };
+      addPermRow.querySelector('#permRevokeVault').onclick = () => {
+        const u = addPermRow.querySelector('#permUserInp').value.trim();
+        if(!u) return;
+        send('set_user_permission', {username: u, canUpload: false, canDownload: false});
+      };
+      addPermRow.querySelector('#permRevokeTr').onclick = () => {
+        const u = addPermRow.querySelector('#permUserInp').value.trim();
+        if(!u) return;
+        send('set_user_permission', {username: u, canTransferUpload: false, canTransferDownload: false});
+      };
+      addPermRow.querySelector('#permGrantTr').onclick = () => {
+        const u = addPermRow.querySelector('#permUserInp').value.trim();
+        if(!u) return;
+        send('set_user_permission', {username: u, canTransferUpload: true, canTransferDownload: true});
       };
 
       const ptbl = document.createElement('table');
-      ptbl.innerHTML = '<thead><tr><th>Utilizator</th><th>Încărcare (Upload)</th><th>Descărcare (Download)</th></tr></thead><tbody></tbody>';
+      ptbl.innerHTML = '<thead><tr><th>Utilizator</th><th>Dosare Upload</th><th>Dosare Download</th><th>Transfer Upload</th><th>Transfer Download</th></tr></thead><tbody></tbody>';
       const ptb = ptbl.querySelector('tbody');
 
       (userPermissions || []).forEach(p => {
         const tr = document.createElement('tr');
         tr.innerHTML = '<td><strong>' + escapeHtml(p.username) + '</strong></td>';
 
-        const upTd = document.createElement('td');
-        const upBtn = document.createElement('button');
-        upBtn.type = 'button';
-        upBtn.className = (p.can_upload ? 'btn-ok' : 'btn-g') + ' btn-xs';
-        upBtn.textContent = p.can_upload ? 'Încărcare: DA' : 'Încărcare: NU';
-        upBtn.onclick = () => send('set_user_permission', {username: p.username, canUpload: !p.can_upload, canDownload: p.can_download});
-        upTd.appendChild(upBtn);
+        const makeToggleTd = (val, lblYes, lblNo, fieldName) => {
+          const td = document.createElement('td');
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = (val ? 'btn-ok' : 'btn-d') + ' btn-xs';
+          b.textContent = val ? lblYes : lblNo;
+          b.onclick = () => {
+            const payload = {username: p.username};
+            payload[fieldName] = !val;
+            send('set_user_permission', payload);
+          };
+          td.appendChild(b);
+          return td;
+        };
 
-        const dnTd = document.createElement('td');
-        const dnBtn = document.createElement('button');
-        dnBtn.type = 'button';
-        dnBtn.className = (p.can_download ? 'btn-ok' : 'btn-g') + ' btn-xs';
-        dnBtn.textContent = p.can_download ? 'Descărcare: DA' : 'Descărcare: NU';
-        dnBtn.onclick = () => send('set_user_permission', {username: p.username, canUpload: p.can_upload, canDownload: !p.can_download});
-        dnTd.appendChild(dnBtn);
-
-        tr.append(upTd, dnTd);
+        tr.append(
+          makeToggleTd(p.can_upload, '✅ DA (Revocă)', '🚫 NU (Acordă)', 'canUpload'),
+          makeToggleTd(p.can_download, '✅ DA (Revocă)', '🚫 NU (Acordă)', 'canDownload'),
+          makeToggleTd(p.can_transfer_upload, '✅ DA (Revocă)', '🚫 NU (Acordă)', 'canTransferUpload'),
+          makeToggleTd(p.can_transfer_download, '✅ DA (Revocă)', '🚫 NU (Acordă)', 'canTransferDownload')
+        );
         ptb.appendChild(tr);
       });
       container.appendChild(ptbl);
@@ -5607,7 +6505,7 @@ function renderLeaderboardModalContent(container){
     return;
   }
   const d = leaderboardData;
-  const canDelTop = !!(me && (me.role === 'admin' || me.role === 'moderator'));
+  const canDelTop = !!(me && (isAdmin() || me.role === 'moderator'));
 
   const retNote = document.createElement('div');
   retNote.className = 'hint';
@@ -5616,7 +6514,7 @@ function renderLeaderboardModalContent(container){
   container.appendChild(retNote);
 
   if(canDelTop){
-    const minDays = me.role === 'admin' ? 14 : 30;
+    const minDays = isAdmin() ? 14 : 30;
     const modBar = document.createElement('div');
     modBar.className = 'row';
     modBar.style.flexWrap = 'wrap';
@@ -5704,7 +6602,7 @@ function renderLeaderboardModalContent(container){
     d.history_weeks.forEach(hw => {
       const card = makeListCard(hw.week_range + ' (' + hw.age_days + ' zile)', hw.entries, hw.week_key);
       if(canDelTop){
-        const okDel = (me.role === 'admin' && hw.age_days >= 14) || (me.role === 'moderator' && hw.age_days >= 30);
+        const okDel = (isAdmin() && hw.age_days >= 14) || (me.role === 'moderator' && hw.age_days >= 30);
         const wBtn = document.createElement('button');
         wBtn.type = 'button';
         wBtn.className = (okDel ? 'btn-d' : 'btn-g') + ' btn-xs';
@@ -5880,10 +6778,96 @@ document.getElementById('bgRemoveBtn').onclick = async () => {
   if(res.ok){ applyBackground(false); showAlert('Fundal eliminat.'); }
 };
 
+const avatarFileInput = document.getElementById('avatarFileInput');
+const triggerAvatarPick = () => { if(avatarFileInput) avatarFileInput.click(); };
+document.getElementById('openAvatarBtn').onclick = triggerAvatarPick;
+document.getElementById('mBtnAvatar').onclick = () => { mobMenuPop.classList.add('hidden'); triggerAvatarPick(); };
+avatarFileInput.onchange = async () => {
+  const f = avatarFileInput.files && avatarFileInput.files[0];
+  if(!f || !me) return;
+  if(f.size > 3 * 1024 * 1024){ showAlert('Poza de profil trebuie să aibă maxim 3 MB.'); avatarFileInput.value = ''; return; }
+  const fd = new FormData();
+  fd.append('avatar', f);
+  try{
+    const resp = await fetch('/api/avatar/upload', {method:'POST', headers:{'X-Sender': me.username}, body:fd});
+    const res = await resp.json();
+    if(res.ok){
+      avatarCacheBust[me.username.toLowerCase()] = res.ts || Date.now();
+      showAlert('🖼️ Poza de profil (avatar) a fost actualizată!');
+    } else {
+      showAlert(res.error || 'Eroare la încărcarea avatarului.');
+    }
+  } catch(_){ showAlert('Eroare de rețea la încărcarea avatarului.'); }
+  avatarFileInput.value = '';
+};
+
+document.getElementById('grantListenerBtn').onclick = () => {
+  const u = tInput.value.trim();
+  if(!u) return;
+  send('set_listener_role', {username: u, grant: true});
+};
+document.getElementById('revokeListenerBtn').onclick = () => {
+  const u = tInput.value.trim();
+  if(!u) return;
+  send('set_listener_role', {username: u, grant: false});
+};
+document.getElementById('grantAdmMgrBtn').onclick = () => {
+  const u = tInput.value.trim();
+  if(!u){ showAlert('Scrie sau selectează numele Adminului/Moderatorului în câmpul Țintă.'); return; }
+  send('set_admin_manager', {username: u, grant: true});
+};
+document.getElementById('revokeAdmMgrBtn').onclick = () => {
+  const u = tInput.value.trim();
+  if(!u){ showAlert('Scrie sau selectează numele în câmpul Țintă.'); return; }
+  send('set_admin_manager', {username: u, grant: false});
+};
+
+function openFounderStorageModal(){
+  openModal('👑 Administrare Spațiu pe Disc (Fondator)', (container) => {
+    const info = document.createElement('div');
+    info.className = 'disk-bar';
+    info.innerHTML = '<span>💾 <strong>Transfer 10GB:</strong> ' + fmtSize(diskUsage.transferBytes) + ' • <strong>Dosare 10GB:</strong> ' + fmtSize(diskUsage.vaultBytes) + ' • <strong>TOTAL:</strong> ' + fmtSize(diskUsage.totalBytes) + '</span>';
+    container.appendChild(info);
+
+    const bulk = document.createElement('div');
+    bulk.className = 'row';
+    bulk.style.flexWrap = 'wrap';
+    bulk.innerHTML = '<button id="fPurgeTr" class="btn-d btn-xs" type="button">🗑️ Șterge TOATE din Transfer 10GB</button>'
+      + '<button id="fPurgeV" class="btn-d btn-xs" type="button">🗑️ Șterge TOATE din Dosare 10GB</button>'
+      + '<button id="fPurgeAll" class="btn-d btn-xs" type="button">🧹 Șterge TOT Spațiul de Stocare</button>';
+    bulk.querySelector('#fPurgeTr').onclick = () => { if(confirm('Ștergi toate fișierele din Transfer 10GB de pe disc?')){ send('founder_purge_storage', {channel:'transfer_10gb'}); setTimeout(openFounderStorageModal, 350); } };
+    bulk.querySelector('#fPurgeV').onclick = () => { if(confirm('Ștergi toate fișierele din Dosare 10GB de pe disc?')){ send('founder_purge_storage', {channel:'vault_5gb'}); setTimeout(openFounderStorageModal, 350); } };
+    bulk.querySelector('#fPurgeAll').onclick = () => { if(confirm('Ștergi TOATE fișierele încărcate (Transfer + Dosare) de pe disc?')){ send('founder_purge_storage', {channel:'all'}); setTimeout(openFounderStorageModal, 350); } };
+    container.appendChild(bulk);
+
+    const tbl = document.createElement('table');
+    tbl.innerHTML = '<thead><tr><th>Canal</th><th>Utilizator</th><th>Fișier</th><th>Mărime</th><th>Data</th><th>Șterge</th></tr></thead><tbody></tbody>';
+    const tb = tbl.querySelector('tbody');
+    (transferHistory || []).forEach(item => {
+      const tr = document.createElement('tr');
+      const chLbl = item.channel === 'vault_5gb' ? 'Dosare 10GB' : 'Transfer 10GB';
+      tr.innerHTML = '<td>' + chLbl + '</td><td><strong>' + escapeHtml(item.sender) + '</strong></td><td>' + escapeHtml(item.item_name) + '</td><td>' + fmtSize(item.size_bytes) + '</td><td>' + escapeHtml(item.datetime_label) + '</td>';
+      const td = document.createElement('td');
+      const db = document.createElement('button');
+      db.type = 'button';
+      db.className = 'btn-d btn-xs';
+      db.textContent = '🗑️ Șterge';
+      db.onclick = () => { send('delete_transfer_entry', {id: item.id}); setTimeout(openFounderStorageModal, 300); };
+      td.appendChild(db);
+      tr.appendChild(td);
+      tb.appendChild(tr);
+    });
+    if((transferHistory || []).length === 0){
+      tb.innerHTML = '<tr><td colspan="6" class="hint">Nu există fișiere pe disc.</td></tr>';
+    }
+    container.appendChild(tbl);
+  });
+}
+
 function handleWSMessage(ev){
   const pkt = JSON.parse(ev.data);
   if(pkt.type === 'auth_error'){ lErr.textContent = pkt.data.message; showAlert(pkt.data.message); }
-  if(pkt.type === 'kicked'){ alert('Deconectat: ' + pkt.data.reason); me = null; location.reload(); }
+  if(pkt.type === 'kicked'){ localStorage.removeItem('haimana_session'); alert('Deconectat: ' + pkt.data.reason); me = null; location.reload(); }
 
   if(pkt.type === 'history'){
     me = pkt.data.me;
@@ -5897,12 +6881,15 @@ function handleWSMessage(ev){
     badWords = pkt.data.badWords || [];
     badWordHits = pkt.data.badWordHits || [];
     transferHistory = pkt.data.transferHistory || [];
+    if(pkt.data.diskUsage) diskUsage = pkt.data.diskUsage;
     if(pkt.data.myVaultPerms) myVaultPerms = pkt.data.myVaultPerms;
     if(pkt.data.preferences) preferences = pkt.data.preferences;
     if(pkt.data.bans) activeBans = pkt.data.bans;
     if(pkt.data.mutes){ activeMutes = pkt.data.mutes; renderActiveMutes(); }
     if(pkt.data.myMute && pkt.data.myMute.muted){ myMuteExpiresAt = pkt.data.myMute.expiresAt || 0; updateMuteBanner(); }
     if(pkt.data.userPermissions) userPermissions = pkt.data.userPermissions;
+    if(pkt.data.accessRequests){ accessRequests = pkt.data.accessRequests; renderStaffReqPill(); }
+    if(pkt.data.accessRequests){ accessRequests = pkt.data.accessRequests; renderStaffReqPill(); }
     if(pkt.data.loginLogs) loginLogs = pkt.data.loginLogs;
     if(pkt.data.autoTrackSec) autoTrackSec = pkt.data.autoTrackSec;
     if(pkt.data.autoTrackFile && !document.getElementById('tracksPathInput').value){
@@ -5938,7 +6925,7 @@ function handleWSMessage(ev){
       document.getElementById('autoTrackAdminBox').classList.remove('hidden');
       renderBadWordsUI();
     }
-    if(me.role === 'admin'){
+    if(isAdmin()){
       admBox.classList.remove('hidden');
       document.getElementById('autoTrackAdminBox').classList.remove('hidden');
       document.getElementById('openAdminWinBtn').classList.remove('hidden');
@@ -5950,6 +6937,9 @@ function handleWSMessage(ev){
       document.querySelectorAll('.admin-only-dur').forEach(el => el.classList.add('hidden'));
     }
 
+    if(pkt.data.staffKeys) renderStaffKeys(pkt.data.staffKeys);
+    if(pkt.data.adminManagers){ adminManagers = pkt.data.adminManagers; renderAdminManagers(); }
+    syncStaffKeysVisibility();
     renderCustomLinks();
     renderSymbols();
     renderRooms();
@@ -5988,7 +6978,7 @@ function handleWSMessage(ev){
 
   if(pkt.type === 'message'){
     if(Number(pkt.data.room_id) === Number(currentRoomId)){
-      addEl(renderMsg(pkt.data));
+      addEl(renderMsg(pkt.data, true));
       playBeep();
     }
   }
@@ -6036,9 +7026,42 @@ function handleWSMessage(ev){
   if(pkt.type === 'transfer_history_update'){
     transferHistory = pkt.data || [];
   }
+  if(pkt.type === 'disk_usage_update'){
+    if(pkt.data) diskUsage = pkt.data;
+  }
+  if(pkt.type === 'avatar_update'){
+    if(pkt.data && pkt.data.username){
+      avatarCacheBust[String(pkt.data.username).toLowerCase()] = pkt.data.ts || Date.now();
+    }
+  }
+  if(pkt.type === 'role_update'){
+    if(me && pkt.data && pkt.data.role){
+      me.role = pkt.data.role;
+      myBadge.textContent = rLabel(me.role);
+      myBadge.className = 'badge r-' + me.role;
+    }
+  }
+  if(pkt.type === 'admin_managers_update'){
+    adminManagers = pkt.data || [];
+    renderAdminManagers();
+  }
+  if(pkt.type === 'admin_manager_status'){
+    if(me && pkt.data){
+      me.can_manage_admins = !!pkt.data.canManageAdmins;
+      if(pkt.data.staffKeys) renderStaffKeys(pkt.data.staffKeys);
+      syncStaffKeysVisibility();
+    }
+  }
 
   if(pkt.type === 'permissions_update'){
     userPermissions = pkt.data || [];
+  }
+  if(pkt.type === 'access_requests_update'){
+    accessRequests = pkt.data || [];
+    renderStaffReqPill();
+    if(canMod() && accessRequests.length > 0){
+      playBeep();
+    }
   }
 
   if(pkt.type === 'my_vault_perms'){
@@ -6155,9 +7178,33 @@ function handleWSMessage(ev){
         left.appendChild(led);
       }
 
+      left.appendChild(makeAvatarImg(u.username));
       const ns = document.createElement('span');
       ns.textContent = u.username + (u.bad_count > 0 && canMod() ? ' (' + u.bad_count + ')' : '');
+      ns.title = 'Ține apăsat 2 secunde pentru @tag';
       left.appendChild(ns);
+      attachLongPressTag(li, u.username);
+      if(canMod() && u.has_pending_req){
+        const rqBadge = document.createElement('button');
+        rqBadge.type = 'button';
+        rqBadge.className = 'req-pill';
+        rqBadge.style.fontSize = '.62rem';
+        rqBadge.style.padding = '1px 6px';
+        rqBadge.textContent = '🙋 Solicită';
+        rqBadge.onclick = (ev) => {
+          ev.stopPropagation();
+          tInput.value = u.username;
+          document.getElementById('openVaultBtn').click();
+        };
+        left.appendChild(rqBadge);
+      }
+      if(u.can_manage_admins){
+        const dp = document.createElement('span');
+        dp.className = 'delegated-pill';
+        dp.textContent = '🔑 Delegat';
+        dp.title = 'Delegat de Fondator să administreze Admini';
+        left.appendChild(dp);
+      }
       if(u.top_rank){
         const tp = document.createElement('span');
         tp.className = 'top-pill top-' + u.top_rank;
@@ -6218,7 +7265,7 @@ table{width:100%;border-collapse:collapse;font-size:.8rem;margin-top:8px;display
 th,td{border:1px solid var(--b);padding:6px 8px;text-align:left}
 th{background:rgba(255,255,255,0.05)}
 .badge{font-size:.7rem;padding:2px 7px;border-radius:999px;font-weight:700}
-.r-admin{background:var(--a);color:#fff}.r-moderator{background:#1c7ed6;color:#fff}
+.r-founder{background:linear-gradient(90deg,#ffd43b,#ff922b);color:#1a1200}.r-admin{background:var(--a);color:#fff}.r-moderator{background:#1c7ed6;color:#fff}
 .hidden{display:none!important}
 .err{color:#ff7b7b;font-size:.85rem;margin-top:6px}
 </style>
