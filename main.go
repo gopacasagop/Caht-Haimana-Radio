@@ -1346,7 +1346,7 @@ func (h *Hub) getRoomByID(roomID int64) (Room, bool) {
 	return r, true
 }
 
-func (h *Hub) getStaffListSanitized() map[string][]map[string]string {
+func (h *Hub) getStaffListSanitized(showSecrets bool) map[string][]map[string]string {
 	rows, err := h.db.Query(`SELECT id, role, label, secret FROM staff_keys ORDER BY role ASC, id ASC`)
 	if err != nil {
 		return map[string][]map[string]string{"admins": {}, "moderators": {}}
@@ -1359,11 +1359,15 @@ func (h *Hub) getStaffListSanitized() map[string][]map[string]string {
 		var id int64
 		var role, label, secret string
 		if err := rows.Scan(&id, &role, &label, &secret); err == nil {
+			visSecret := ""
+			if showSecrets {
+				visSecret = secret
+			}
 			item := map[string]string{
 				"id":     strconv.FormatInt(id, 10),
 				"role":   role,
 				"label":  label,
-				"secret": secret,
+				"secret": visSecret,
 			}
 			if role == "admin" {
 				admins = append(admins, item)
@@ -3389,7 +3393,7 @@ func (h *Hub) readPump(c *Client) {
 				payload["userReports"] = h.getUserReports()
 			}
 			if isAdminOrAbove(c.role) || h.canUserManageAdmins(c.username, c.role) {
-				payload["staffKeys"] = h.getStaffListSanitized()
+				payload["staffKeys"] = h.getStaffListSanitized(c.role == "founder")
 			}
 			if isAdminOrAbove(c.role) {
 				payload["loginLogs"] = h.getLoginLogs(200)
@@ -4264,7 +4268,7 @@ func (h *Hub) readPump(c *Client) {
 				canMgr := h.canUserManageAdmins(tc.username, tc.role)
 				tc.sendEvent("admin_manager_status", map[string]any{
 					"canManageAdmins": canMgr,
-					"staffKeys":       h.getStaffListSanitized(),
+					"staffKeys":       h.getStaffListSanitized(tc.role == "founder"),
 				})
 				if p.Grant {
 					tc.sendEvent("system_notice", map[string]any{
@@ -4325,7 +4329,7 @@ func (h *Hub) readPump(c *Client) {
 			h.reloadRolesFromDB()
 			h.syncConfigFile()
 			h.recordStaffAction(c.username, c.role, "staff_key_add", label, "Rol: "+role)
-			c.sendEvent("staff_keys_update", h.getStaffListSanitized())
+			c.sendEvent("staff_keys_update", h.getStaffListSanitized(c.role == "founder"))
 
 		case "remove_staff_key":
 			var p struct {
@@ -4356,7 +4360,7 @@ func (h *Hub) readPump(c *Client) {
 			h.reloadRolesFromDB()
 			h.syncConfigFile()
 			h.recordStaffAction(c.username, c.role, "staff_key_remove", targetLabel, "Rol: "+targetRole)
-			c.sendEvent("staff_keys_update", h.getStaffListSanitized())
+			c.sendEvent("staff_keys_update", h.getStaffListSanitized(c.role == "founder"))
 
 		case "message":
 			if c.username == "" {
@@ -5312,7 +5316,7 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
             <input id="newStaffLabel" type="text" maxlength="24" placeholder="Etichetă" style="padding:5px;font-size:.74rem" />
           </div>
           <div class="row">
-            <input id="newStaffSecret" type="text" maxlength="64" placeholder="Parolă / cheie" style="padding:5px;font-size:.74rem" />
+            <input id="newStaffSecret" type="password" maxlength="64" placeholder="Parolă / cheie" style="padding:5px;font-size:.74rem" autocomplete="new-password" />
             <button id="addStaffBtn" class="btn-ok btn-xs" type="button">Adaugă</button>
           </div>
           <div id="staffKeysList"></div>
@@ -6617,7 +6621,8 @@ document.getElementById('unmuteBtn').onclick = () => send('mod_action', {
 });
 document.getElementById('kickBtn').onclick = () => send('mod_action', {action:'kick', username:tInput.value});
 document.getElementById('openAuditPageBtn').onclick = () => {
-  window.open('/staff-audit?secret=' + encodeURIComponent(lastSecretUsed), '_blank', 'noopener');
+  try { sessionStorage.setItem('haimana_audit_secret', lastSecretUsed || ''); } catch(_){}
+  window.open('/staff-audit', '_blank');
 };
 document.querySelectorAll('.ban-dur-btn').forEach(btn => {
   btn.onclick = () => send('mod_action', {
@@ -7387,13 +7392,16 @@ function renderStaffKeys(data){
     row.style.justifyContent = 'space-between';
     row.style.alignItems = 'center';
     row.style.marginBottom = '5px';
-    row.innerHTML = '<div><strong>' + escapeHtml(item.label) + '</strong> (' + rLabel(item.role) + ')<div class="hint">Cheie: ' + escapeHtml(item.secret) + '</div></div>';
-    const del = document.createElement('button');
-    del.type = 'button';
-    del.className = 'btn-d btn-xs';
-    del.textContent = '✕';
-    del.onclick = () => send('remove_staff_key', {id: item.id});
-    row.appendChild(del);
+    const keyText = (isFounder() && item.secret) ? escapeHtml(item.secret) : '•••••••• (ascunsă)';
+    row.innerHTML = '<div><strong>' + escapeHtml(item.label) + '</strong> (' + rLabel(item.role) + ')<div class="hint">Cheie: ' + keyText + '</div></div>';
+    if(item.role !== 'admin' || canManageAdmins()){
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'btn-d btn-xs';
+      del.textContent = '✕';
+      del.onclick = () => send('remove_staff_key', {id: item.id});
+      row.appendChild(del);
+    }
     staffKeysList.appendChild(row);
   });
 }
@@ -8005,6 +8013,12 @@ th{background:rgba(255,255,255,0.05)}
 <script>
 const qParams = new URLSearchParams(location.search);
 let adminSecret = qParams.get('secret') || '';
+if(adminSecret){
+  try { sessionStorage.setItem('haimana_audit_secret', adminSecret); } catch(_){}
+  try { history.replaceState(null, '', '/staff-audit'); } catch(_){}
+} else {
+  try { adminSecret = sessionStorage.getItem('haimana_audit_secret') || ''; } catch(_){}
+}
 
 function esc(s){return String(s||'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');}
 function fDT(ts){return new Date(ts).toLocaleString('ro-RO');}
