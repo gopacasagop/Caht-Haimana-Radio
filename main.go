@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/subtle"
 	"database/sql"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -286,6 +287,7 @@ type Hub struct {
 	transfersDir string
 	vaultDir     string
 	avatarsDir   string
+	exportsDir   string
 	cfg          Config
 	clients      map[*Client]bool
 	mutedUntil   map[string]int64
@@ -310,9 +312,11 @@ func main() {
 	transfersDir := filepath.Join(baseDir, "transfers_10gb")
 	vaultDir := filepath.Join(baseDir, "vault_5gb")
 	avatarsDir := filepath.Join(baseDir, "avatars")
+	exportsDir := filepath.Join(baseDir, "exports_ip_monitor")
 	_ = os.MkdirAll(transfersDir, 0755)
 	_ = os.MkdirAll(vaultDir, 0755)
 	_ = os.MkdirAll(avatarsDir, 0755)
+	_ = os.MkdirAll(exportsDir, 0755)
 
 	dbPath := filepath.Join(baseDir, "haimana_chat.db")
 	db, err := sql.Open("sqlite", dbPath)
@@ -332,6 +336,7 @@ func main() {
 		transfersDir: transfersDir,
 		vaultDir:     vaultDir,
 		avatarsDir:   avatarsDir,
+		exportsDir:   exportsDir,
 		cfg:          cfg,
 		clients:      make(map[*Client]bool),
 		mutedUntil:   make(map[string]int64),
@@ -354,6 +359,7 @@ func main() {
 	go hub.autoTrackWorker()
 	go hub.weeklyStatsWorker()
 	go hub.muteExpiryWorker()
+	go hub.autoExportWorker()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", hub.handleChatPage)
@@ -361,6 +367,12 @@ func main() {
 	mux.HandleFunc("/staff-audit", hub.handleAuditPage)
 	mux.HandleFunc("/api/audit/data", hub.handleAuditData)
 	mux.HandleFunc("/api/audit/delete", hub.handleAuditDelete)
+	mux.HandleFunc("/admin-multi-ip", hub.handleMultiIPPage)
+	mux.HandleFunc("/api/admin/multi-ip/data", hub.handleMultiIPData)
+	mux.HandleFunc("/founder-ip-watch", hub.handleFounderIPWatchPage)
+	mux.HandleFunc("/api/founder/ip-watch/data", hub.handleFounderIPWatchData)
+	mux.HandleFunc("/api/founder/ip-watch/csv", hub.handleFounderIPWatchCSV)
+	mux.HandleFunc("/api/founder/ip-watch/export-now", hub.handleFounderIPWatchExportNow)
 	mux.HandleFunc("/api/health", hub.handleHealth)
 	mux.HandleFunc("/api/bg", hub.handleGetBg)
 	mux.HandleFunc("/api/bg/upload", hub.handleUploadBg)
@@ -3004,6 +3016,528 @@ func (h *Hub) handleAuditDelete(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 }
 
+
+type IPChangeEvent struct {
+	AtMs    int64  `json:"at_ms"`
+	DateStr string `json:"date_str"`
+	TimeStr string `json:"time_str"`
+	FromIP  string `json:"from_ip"`
+	ToIP    string `json:"to_ip"`
+}
+
+type IPUsageStat struct {
+	IP    string `json:"ip"`
+	Count int    `json:"count"`
+}
+
+type UserIPReport struct {
+	Username        string          `json:"username"`
+	Role            string          `json:"role"`
+	UniqueIPCount   int             `json:"unique_ip_count"`
+	ChangesCount    int             `json:"changes_count"`
+	TotalLogins     int             `json:"total_logins"`
+	MaxDailyChanges int             `json:"max_daily_changes"`
+	HighAlert       bool            `json:"high_alert"`
+	LastSeen        string          `json:"last_seen"`
+	IPUsages        []IPUsageStat   `json:"ip_usages"`
+	Timeline        []IPChangeEvent `json:"timeline"`
+}
+
+type IPCloneUser struct {
+	Username string `json:"username"`
+	Role     string `json:"role"`
+	Count    int    `json:"count"`
+}
+
+type IPCloneGroup struct {
+	IP        string        `json:"ip"`
+	UserCount int           `json:"user_count"`
+	LastSeen  string        `json:"last_seen"`
+	Users     []IPCloneUser `json:"users"`
+}
+
+type IPAnalyticsPayload struct {
+	PeriodType      string         `json:"period_type"`
+	PeriodKey       string         `json:"period_key"`
+	PeriodLabel     string         `json:"period_label"`
+	AvailableWeeks  []string       `json:"available_weeks"`
+	AvailableMonths []string       `json:"available_months"`
+	Users           []UserIPReport `json:"users"`
+	Clones          []IPCloneGroup `json:"clones"`
+	ExportFolder    string         `json:"export_folder"`
+}
+
+func (h *Hub) computeIPAnalytics(periodType, periodKey string) IPAnalyticsPayload {
+	now := time.Now()
+	loc := now.Location()
+	if periodType != "month" {
+		periodType = "week"
+	}
+
+	curWeekKey, _, curMon, _ := weekBounds(now)
+	curMonthKey := now.Format("2006-01")
+
+	if strings.TrimSpace(periodKey) == "" {
+		if periodType == "month" {
+			periodKey = curMonthKey
+		} else {
+			periodKey = curWeekKey
+		}
+	}
+
+	var startMs, endMs int64
+	var periodLabel string
+	if periodType == "month" {
+		t, err := time.ParseInLocation("2006-01", periodKey, loc)
+		if err != nil {
+			t = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
+			periodKey = t.Format("2006-01")
+		}
+		startT := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, loc)
+		endT := startT.AddDate(0, 1, 0)
+		startMs = startT.UnixMilli()
+		endMs = endT.UnixMilli()
+		periodLabel = fmt.Sprintf("Luna %s (%s – %s)", periodKey, startT.Format("02.01.2006"), endT.Add(-time.Second).Format("02.01.2006"))
+	} else {
+		t, err := time.ParseInLocation("2006-01-02", periodKey, loc)
+		if err != nil {
+			t = curMon
+			periodKey = curWeekKey
+		}
+		wk, rng, mon, _ := weekBounds(t)
+		periodKey = wk
+		startMs = mon.UnixMilli()
+		endMs = mon.AddDate(0, 0, 7).UnixMilli()
+		periodLabel = rng
+	}
+
+	// Collect available weeks & months from login_logs
+	weeksSet := map[string]bool{curWeekKey: true}
+	monthsSet := map[string]bool{curMonthKey: true}
+	if wRows, err := h.db.Query(`SELECT created_at FROM login_logs ORDER BY created_at DESC LIMIT 5000`); err == nil {
+		defer wRows.Close()
+		for wRows.Next() {
+			var ts int64
+			if err := wRows.Scan(&ts); err == nil && ts > 0 {
+				tm := time.UnixMilli(ts).In(loc)
+				wk, _, _, _ := weekBounds(tm)
+				weeksSet[wk] = true
+				monthsSet[tm.Format("2006-01")] = true
+			}
+		}
+	}
+	availWeeks := make([]string, 0, len(weeksSet))
+	for k := range weeksSet {
+		availWeeks = append(availWeeks, k)
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(availWeeks)))
+
+	availMonths := make([]string, 0, len(monthsSet))
+	for k := range monthsSet {
+		availMonths = append(availMonths, k)
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(availMonths)))
+
+	// Query logs in [startMs, endMs) chronologically
+	rows, err := h.db.Query(`
+		SELECT username, role, ip_address, date_str, time_str, created_at
+		FROM login_logs
+		WHERE created_at >= ? AND created_at < ?
+		ORDER BY created_at ASC, id ASC
+	`, startMs, endMs)
+
+	type userAcc struct {
+		username   string
+		role       string
+		lastIP     string
+		lastSeen   string
+		total      int
+		changes    int
+		ipCounts   map[string]int
+		dayChanges map[string]int
+		timeline   []IPChangeEvent
+	}
+	type ipAcc struct {
+		ip       string
+		lastSeen string
+		users    map[string]*IPCloneUser
+	}
+
+	uMap := make(map[string]*userAcc)
+	iMap := make(map[string]*ipAcc)
+
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var uname, role, ip, dStr, tStr string
+			var ts int64
+			if err := rows.Scan(&uname, &role, &ip, &dStr, &tStr, &ts); err != nil {
+				continue
+			}
+			ip = strings.TrimSpace(ip)
+			uname = strings.TrimSpace(uname)
+			if ip == "" || uname == "" {
+				continue
+			}
+			uk := strings.ToLower(uname)
+			ua, ok := uMap[uk]
+			if !ok {
+				ua = &userAcc{
+					username:   uname,
+					role:       role,
+					ipCounts:   make(map[string]int),
+					dayChanges: make(map[string]int),
+				}
+				uMap[uk] = ua
+			}
+			ua.role = role
+			ua.total++
+			ua.ipCounts[ip]++
+			ua.lastSeen = dStr + " " + tStr
+			if ua.lastIP != "" && ua.lastIP != ip {
+				ua.changes++
+				ua.dayChanges[dStr]++
+				ua.timeline = append(ua.timeline, IPChangeEvent{
+					AtMs:    ts,
+					DateStr: dStr,
+					TimeStr: tStr,
+					FromIP:  ua.lastIP,
+					ToIP:    ip,
+				})
+			}
+			ua.lastIP = ip
+
+			ia, ok := iMap[ip]
+			if !ok {
+				ia = &ipAcc{ip: ip, users: make(map[string]*IPCloneUser)}
+				iMap[ip] = ia
+			}
+			ia.lastSeen = dStr + " " + tStr
+			cu, ok := ia.users[uk]
+			if !ok {
+				cu = &IPCloneUser{Username: uname, Role: role}
+				ia.users[uk] = cu
+			}
+			cu.Role = role
+			cu.Count++
+		}
+	}
+
+	usersOut := make([]UserIPReport, 0)
+	for _, ua := range uMap {
+		if len(ua.ipCounts) < 2 && ua.changes == 0 {
+			continue
+		}
+		usages := make([]IPUsageStat, 0, len(ua.ipCounts))
+		for ip, cnt := range ua.ipCounts {
+			usages = append(usages, IPUsageStat{IP: ip, Count: cnt})
+		}
+		sort.Slice(usages, func(i, j int) bool {
+			if usages[i].Count != usages[j].Count {
+				return usages[i].Count > usages[j].Count
+			}
+			return usages[i].IP < usages[j].IP
+		})
+		maxDay := 0
+		for _, dc := range ua.dayChanges {
+			if dc > maxDay {
+				maxDay = dc
+			}
+		}
+		if ua.timeline == nil {
+			ua.timeline = []IPChangeEvent{}
+		}
+		usersOut = append(usersOut, UserIPReport{
+			Username:        ua.username,
+			Role:            ua.role,
+			UniqueIPCount:   len(ua.ipCounts),
+			ChangesCount:    ua.changes,
+			TotalLogins:     ua.total,
+			MaxDailyChanges: maxDay,
+			HighAlert:       maxDay > 3,
+			LastSeen:        ua.lastSeen,
+			IPUsages:        usages,
+			Timeline:        ua.timeline,
+		})
+	}
+	sort.Slice(usersOut, func(i, j int) bool {
+		if usersOut[i].HighAlert != usersOut[j].HighAlert {
+			return usersOut[i].HighAlert
+		}
+		if usersOut[i].ChangesCount != usersOut[j].ChangesCount {
+			return usersOut[i].ChangesCount > usersOut[j].ChangesCount
+		}
+		if usersOut[i].UniqueIPCount != usersOut[j].UniqueIPCount {
+			return usersOut[i].UniqueIPCount > usersOut[j].UniqueIPCount
+		}
+		return strings.ToLower(usersOut[i].Username) < strings.ToLower(usersOut[j].Username)
+	})
+
+	clonesOut := make([]IPCloneGroup, 0)
+	for _, ia := range iMap {
+		if len(ia.users) < 2 {
+			continue
+		}
+		ulist := make([]IPCloneUser, 0, len(ia.users))
+		for _, cu := range ia.users {
+			ulist = append(ulist, *cu)
+		}
+		sort.Slice(ulist, func(i, j int) bool {
+			if ulist[i].Count != ulist[j].Count {
+				return ulist[i].Count > ulist[j].Count
+			}
+			return strings.ToLower(ulist[i].Username) < strings.ToLower(ulist[j].Username)
+		})
+		clonesOut = append(clonesOut, IPCloneGroup{
+			IP:        ia.ip,
+			UserCount: len(ulist),
+			LastSeen:  ia.lastSeen,
+			Users:     ulist,
+		})
+	}
+	sort.Slice(clonesOut, func(i, j int) bool {
+		if clonesOut[i].UserCount != clonesOut[j].UserCount {
+			return clonesOut[i].UserCount > clonesOut[j].UserCount
+		}
+		return clonesOut[i].IP < clonesOut[j].IP
+	})
+
+	return IPAnalyticsPayload{
+		PeriodType:      periodType,
+		PeriodKey:       periodKey,
+		PeriodLabel:     periodLabel,
+		AvailableWeeks:  availWeeks,
+		AvailableMonths: availMonths,
+		Users:           usersOut,
+		Clones:          clonesOut,
+		ExportFolder:    filepath.Join("exports_ip_monitor", curMonthKey),
+	}
+}
+
+func (h *Hub) writeIPCSVFiles(monthKey, weekKey string) (string, error) {
+	if strings.TrimSpace(monthKey) == "" {
+		monthKey = time.Now().Format("2006-01")
+	}
+	if strings.TrimSpace(weekKey) == "" {
+		weekKey, _, _, _ = weekBounds(time.Now())
+	}
+	monthDir := filepath.Join(h.exportsDir, monthKey)
+	if err := os.MkdirAll(monthDir, 0755); err != nil {
+		return "", err
+	}
+
+	writeUsersCSV := func(path string, data IPAnalyticsPayload) error {
+		f, err := os.Create(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, _ = f.Write([]byte{0xEF, 0xBB, 0xBF}) // UTF-8 BOM for Excel
+		w := csv.NewWriter(f)
+		_ = w.Write([]string{"Perioada", "Utilizator", "Grad", "Nr_IP_Distincte", "Schimbari_IP", "Max_Schimbari_Zi", "Alerta_Peste_3_Zi", "Total_Logari", "Utilizare_IP", "Ultima_Logare"})
+		for _, u := range data.Users {
+			parts := make([]string, 0, len(u.IPUsages))
+			for _, st := range u.IPUsages {
+				parts = append(parts, fmt.Sprintf("%s (%dx)", st.IP, st.Count))
+			}
+			al := "NU"
+			if u.HighAlert {
+				al = "DA (>3/zi)"
+			}
+			_ = w.Write([]string{
+				data.PeriodLabel,
+				u.Username,
+				u.Role,
+				strconv.Itoa(u.UniqueIPCount),
+				strconv.Itoa(u.ChangesCount),
+				strconv.Itoa(u.MaxDailyChanges),
+				al,
+				strconv.Itoa(u.TotalLogins),
+				strings.Join(parts, "; "),
+				u.LastSeen,
+			})
+		}
+		w.Flush()
+		return w.Error()
+	}
+
+	writeClonesCSV := func(path string, data IPAnalyticsPayload) error {
+		f, err := os.Create(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, _ = f.Write([]byte{0xEF, 0xBB, 0xBF})
+		w := csv.NewWriter(f)
+		_ = w.Write([]string{"Perioada", "IP", "Nr_Conturi", "Utilizatori", "Ultima_Activitate"})
+		for _, cl := range data.Clones {
+			parts := make([]string, 0, len(cl.Users))
+			for _, u := range cl.Users {
+				parts = append(parts, fmt.Sprintf("%s [%s] (%dx)", u.Username, u.Role, u.Count))
+			}
+			_ = w.Write([]string{
+				data.PeriodLabel,
+				cl.IP,
+				strconv.Itoa(cl.UserCount),
+				strings.Join(parts, "; "),
+				cl.LastSeen,
+			})
+		}
+		w.Flush()
+		return w.Error()
+	}
+
+	monthData := h.computeIPAnalytics("month", monthKey)
+	weekData := h.computeIPAnalytics("week", weekKey)
+
+	if err := writeUsersCSV(filepath.Join(monthDir, fmt.Sprintf("schimbari_ip_lunar_%s.csv", monthKey)), monthData); err != nil {
+		return "", err
+	}
+	if err := writeUsersCSV(filepath.Join(monthDir, fmt.Sprintf("schimbari_ip_saptamanal_%s.csv", weekKey)), weekData); err != nil {
+		return "", err
+	}
+	if err := writeClonesCSV(filepath.Join(monthDir, fmt.Sprintf("clone_ip_lunar_%s.csv", monthKey)), monthData); err != nil {
+		return "", err
+	}
+	return monthDir, nil
+}
+
+func (h *Hub) autoExportWorker() {
+	runOnce := func() {
+		now := time.Now()
+		mk := now.Format("2006-01")
+		wk, _, _, _ := weekBounds(now)
+		_, _ = h.writeIPCSVFiles(mk, wk)
+	}
+	runOnce()
+	ticker := time.NewTicker(30 * time.Minute)
+	defer ticker.Stop()
+	for range ticker.C {
+		runOnce()
+	}
+}
+
+func (h *Hub) handleMultiIPPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = multiIPHTMLTemplate.Execute(w, nil)
+}
+
+func (h *Hub) handleMultiIPData(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	secret := strings.TrimSpace(r.Header.Get("X-Admin-Secret"))
+	if secret == "" {
+		secret = strings.TrimSpace(r.URL.Query().Get("secret"))
+	}
+	if !isAdminOrAbove(h.resolveRole(secret)) {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Acces permis doar Adminilor și Fondatorului."})
+		return
+	}
+	pType := strings.TrimSpace(r.URL.Query().Get("period"))
+	pKey := strings.TrimSpace(r.URL.Query().Get("key"))
+	data := h.computeIPAnalytics(pType, pKey)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": data})
+}
+
+func (h *Hub) handleFounderIPWatchPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = founderIPWatchHTMLTemplate.Execute(w, nil)
+}
+
+func (h *Hub) handleFounderIPWatchData(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	secret := strings.TrimSpace(r.Header.Get("X-Founder-Secret"))
+	if secret == "" {
+		secret = strings.TrimSpace(r.URL.Query().Get("secret"))
+	}
+	if h.resolveRole(secret) != "founder" {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Acces strict rezervat Fondatorului."})
+		return
+	}
+	pType := strings.TrimSpace(r.URL.Query().Get("period"))
+	pKey := strings.TrimSpace(r.URL.Query().Get("key"))
+	data := h.computeIPAnalytics(pType, pKey)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": data})
+}
+
+func (h *Hub) handleFounderIPWatchExportNow(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	secret := strings.TrimSpace(r.Header.Get("X-Founder-Secret"))
+	if h.resolveRole(secret) != "founder" {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Acces strict rezervat Fondatorului."})
+		return
+	}
+	now := time.Now()
+	mk := now.Format("2006-01")
+	wk, _, _, _ := weekBounds(now)
+	dir, err := h.writeIPCSVFiles(mk, wk)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Eroare la scrierea fișierelor CSV: " + err.Error()})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "folder": dir})
+}
+
+func (h *Hub) handleFounderIPWatchCSV(w http.ResponseWriter, r *http.Request) {
+	secret := strings.TrimSpace(r.Header.Get("X-Founder-Secret"))
+	if secret == "" {
+		secret = strings.TrimSpace(r.URL.Query().Get("secret"))
+	}
+	if h.resolveRole(secret) != "founder" {
+		http.Error(w, "Acces strict rezervat Fondatorului.", http.StatusForbidden)
+		return
+	}
+	pType := strings.TrimSpace(r.URL.Query().Get("period"))
+	pKey := strings.TrimSpace(r.URL.Query().Get("key"))
+	tab := strings.TrimSpace(r.URL.Query().Get("tab"))
+	data := h.computeIPAnalytics(pType, pKey)
+
+	fname := fmt.Sprintf("schimbari_ip_%s_%s.csv", data.PeriodType, data.PeriodKey)
+	if tab == "clones" {
+		fname = fmt.Sprintf("clone_ip_%s_%s.csv", data.PeriodType, data.PeriodKey)
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", fname))
+	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
+	cw := csv.NewWriter(w)
+	if tab == "clones" {
+		_ = cw.Write([]string{"Perioada", "IP", "Nr_Conturi", "Utilizatori", "Ultima_Activitate"})
+		for _, cl := range data.Clones {
+			parts := make([]string, 0, len(cl.Users))
+			for _, u := range cl.Users {
+				parts = append(parts, fmt.Sprintf("%s [%s] (%dx)", u.Username, u.Role, u.Count))
+			}
+			_ = cw.Write([]string{data.PeriodLabel, cl.IP, strconv.Itoa(cl.UserCount), strings.Join(parts, "; "), cl.LastSeen})
+		}
+	} else {
+		_ = cw.Write([]string{"Perioada", "Utilizator", "Grad", "Nr_IP_Distincte", "Schimbari_IP", "Max_Schimbari_Zi", "Alerta_Peste_3_Zi", "Total_Logari", "Utilizare_IP", "Ultima_Logare"})
+		for _, u := range data.Users {
+			parts := make([]string, 0, len(u.IPUsages))
+			for _, st := range u.IPUsages {
+				parts = append(parts, fmt.Sprintf("%s (%dx)", st.IP, st.Count))
+			}
+			al := "NU"
+			if u.HighAlert {
+				al = "DA (>3/zi)"
+			}
+			_ = cw.Write([]string{
+				data.PeriodLabel, u.Username, u.Role,
+				strconv.Itoa(u.UniqueIPCount), strconv.Itoa(u.ChangesCount),
+				strconv.Itoa(u.MaxDailyChanges), al, strconv.Itoa(u.TotalLogins),
+				strings.Join(parts, "; "), u.LastSeen,
+			})
+		}
+	}
+	cw.Flush()
+}
+
 func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {
 	h.mu.RLock()
 	online := len(h.clients)
@@ -3396,7 +3930,7 @@ func (h *Hub) readPump(c *Client) {
 				payload["staffKeys"] = h.getStaffListSanitized(c.role == "founder")
 			}
 			if isAdminOrAbove(c.role) {
-				payload["loginLogs"] = h.getLoginLogs(200)
+				payload["loginLogs"] = h.getLoginLogs(1000)
 			}
 			if c.role == "founder" {
 				payload["adminManagers"] = h.getAdminManagersList()
@@ -4221,7 +4755,7 @@ func (h *Hub) readPump(c *Client) {
 		case "refresh_admin_data":
 			if isAdminOrAbove(c.role) {
 				c.sendEvent("admin_data", map[string]any{
-					"loginLogs":       h.getLoginLogs(200),
+					"loginLogs":       h.getLoginLogs(1000),
 					"bans":            h.getActiveBans(),
 					"preferences":     h.getPreferences(100),
 					"badWordHits":     h.getBadWordHits(100),
@@ -5069,6 +5603,8 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
         <button id="openBadInvBtn" class="btn-g hidden desk-menu-btn" type="button">🚨 Inventar Limbaj</button>
         <button id="openAdminWinBtn" class="btn-p hidden desk-menu-btn" type="button">🛡️ Logări & Blocări Admin</button>
         <button id="openAuditPageBtn" class="btn-p hidden desk-menu-btn" type="button">📊 Jurnal Staff (6 luni)</button>
+        <button id="openMultiIPBtn" class="btn-p hidden desk-menu-btn" type="button">🌐 Multi-IP</button>
+        <button id="openFounderIPBtn" class="btn-w hidden desk-menu-btn" type="button">👑 Monitor IP</button>
         <button id="bUsers" class="btn-g" type="button">👥 Online</button>
         <button id="bStaff" class="btn-g hidden" type="button">⚙️ Staff</button>
         <input id="avatarFileInput" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" />
@@ -5097,6 +5633,8 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
       <button id="mBtnBadInv" class="btn-g hidden" type="button">🚨 Inventar Limbaj</button>
       <button id="mBtnAdminWin" class="btn-p hidden" type="button">🛡️ Logări & Blocări Admin</button>
       <button id="mBtnAudit" class="btn-p hidden" type="button">📊 Jurnal Staff (6 luni)</button>
+      <button id="mBtnMultiIP" class="btn-p hidden" type="button">🌐 Utilizatori Multi-IP</button>
+      <button id="mBtnFounderIP" class="btn-w hidden" type="button">👑 Monitor Schimbări IP (Fondator)</button>
       <a href="http://haimanaradio.go.ro/" target="_blank" rel="noopener" class="btn-g" style="text-decoration:none;padding:9px 11px;border-radius:8px;font-size:.84rem;font-weight:600">🌐 Sait Haimana Radio</a>
       <button id="mBtnAvatar" class="btn-g" type="button">🖼️ Poză Profil (Avatar)</button>
       <button id="mBtnLogout" class="btn-d" type="button">🚪 Ieși din chat</button>
@@ -6523,6 +7061,8 @@ function syncMobileMenuVisibility(){
   document.getElementById('mBtnBadInv').classList.toggle('hidden', !canMod());
   document.getElementById('mBtnAdminWin').classList.toggle('hidden', !(isAdmin()));
   document.getElementById('mBtnAudit').classList.toggle('hidden', !(isAdmin()));
+  document.getElementById('mBtnMultiIP').classList.toggle('hidden', !(isAdmin()));
+  document.getElementById('mBtnFounderIP').classList.toggle('hidden', !(isFounder()));
 }
 
 document.getElementById('mBtnLeaderboard').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openLeaderboardBtn').click(); };
@@ -6540,6 +7080,16 @@ document.getElementById('mBtnPrefs').onclick = () => { mobMenuPop.classList.add(
 document.getElementById('mBtnBadInv').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openBadInvBtn').click(); };
 document.getElementById('mBtnAdminWin').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openAdminWinBtn').click(); };
 document.getElementById('mBtnAudit').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openAuditPageBtn').click(); };
+document.getElementById('openMultiIPBtn').onclick = () => {
+  try { sessionStorage.setItem('haimana_audit_secret', lastSecretUsed || ''); } catch(_){}
+  window.open('/admin-multi-ip', '_blank');
+};
+document.getElementById('openFounderIPBtn').onclick = () => {
+  try { sessionStorage.setItem('haimana_audit_secret', lastSecretUsed || ''); } catch(_){}
+  window.open('/founder-ip-watch', '_blank');
+};
+document.getElementById('mBtnMultiIP').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openMultiIPBtn').click(); };
+document.getElementById('mBtnFounderIP').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openFounderIPBtn').click(); };
 document.getElementById('mBtnLogout').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('logoutBtn').click(); };
 
 bUsers.onclick = () => {
@@ -7029,42 +7579,112 @@ document.getElementById('openAdminWinBtn').onclick = () => {
   send('refresh_admin_data', {});
   openModal('🛡️ Panou Admin — Logări, Blocări & Deblocări', (container) => {
     const hLog = document.createElement('h4');
-    hLog.textContent = 'Utilizatori conectați (Nume, IP, Zi, Data, Ora:Minut)';
+    hLog.textContent = 'Utilizatori conectați — Căutare rapidă după toate criteriile';
     container.appendChild(hLog);
+
+    const fBar = document.createElement('div');
+    fBar.className = 'card-item';
+    fBar.style.display = 'grid';
+    fBar.style.gridTemplateColumns = 'repeat(auto-fit, minmax(125px, 1fr))';
+    fBar.style.gap = '6px';
+    fBar.innerHTML = '<input id="fLogName" type="text" placeholder="🔍 Nume..." />'
+      + '<input id="fLogIP" type="text" placeholder="🌐 IP (ex: 86.120.)..." />'
+      + '<select id="fLogDay"><option value="">📅 Zi: Toate</option><option value="Luni">Luni</option><option value="Marți">Marți</option><option value="Miercuri">Miercuri</option><option value="Joi">Joi</option><option value="Vineri">Vineri</option><option value="Sâmbătă">Sâmbătă</option><option value="Duminică">Duminică</option></select>'
+      + '<input id="fLogDate" type="text" placeholder="📆 Data (ex: 18.12)" />'
+      + '<input id="fLogTime" type="text" placeholder="⏰ Ora:Min (ex: 22:)" />'
+      + '<select id="fLogBan"><option value="">🛡️ Blocare: Toți</option><option value="banned">Doar blocați</option><option value="unbanned">Doar neblocați</option><option value="24 ore">24h / 1 zi</option><option value="72 ore">72h / 3 zile</option><option value="336 ore">14 zile</option><option value="720 ore">30 zile</option><option value="Permanent">Permanent</option></select>'
+      + '<button id="fLogReset" class="btn-g btn-xs" type="button">✕ Resetează filtre</button>';
+    container.appendChild(fBar);
+
+    const cntInfo = document.createElement('div');
+    cntInfo.className = 'hint';
+    container.appendChild(cntInfo);
 
     const tbl = document.createElement('table');
     tbl.innerHTML = '<thead><tr><th>Nume</th><th>IP</th><th>Zi</th><th>Data</th><th>Ora:Min</th><th>Blocare</th></tr></thead><tbody></tbody>';
     const tb = tbl.querySelector('tbody');
+    container.appendChild(tbl);
 
-    (loginLogs || []).forEach(rec => {
-      const tr = document.createElement('tr');
-      tr.innerHTML = '<td><strong>' + escapeHtml(rec.username) + '</strong> <span class="badge r-' + rec.role + '">' + rLabel(rec.role) + '</span></td>'
-        + '<td>' + escapeHtml(rec.ip) + '</td>'
-        + '<td>' + escapeHtml(rec.day_name) + '</td>'
-        + '<td>' + escapeHtml(rec.date_str) + '</td>'
-        + '<td>' + escapeHtml(rec.time_str) + '</td>';
+    const getBanInfo = (rec) => {
+      const uLow = (rec.username || '').toLowerCase();
+      return (activeBans || []).find(b =>
+        (b.target_type === 'username' && (b.target_value || '').toLowerCase() === uLow) ||
+        (b.target_type === 'ip' && b.target_value === rec.ip)
+      ) || null;
+    };
 
-      const actTd = document.createElement('td');
-      actTd.style.display = 'flex';
-      actTd.style.gap = '3px';
-      actTd.style.flexWrap = 'wrap';
+    const drawLogs = () => {
+      const qName = fBar.querySelector('#fLogName').value.trim().toLowerCase();
+      const qIP = fBar.querySelector('#fLogIP').value.trim().toLowerCase();
+      const qDay = fBar.querySelector('#fLogDay').value;
+      const qDate = fBar.querySelector('#fLogDate').value.trim().toLowerCase();
+      const qTime = fBar.querySelector('#fLogTime').value.trim().toLowerCase();
+      const qBan = fBar.querySelector('#fLogBan').value;
 
-      [['24h','24h/1z'],['72h','72h/3z'],['336h','336h/14z'],['720h','720h/30z'],['perm','Perm']].forEach(([dKey, dLbl]) => {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'btn-d btn-xs';
-        b.textContent = dLbl;
-        b.onclick = () => {
-          send('mod_action', {action:'ban', targetType:'username', username: rec.username, duration: dKey});
-          setTimeout(() => send('refresh_admin_data', {}), 300);
-        };
-        actTd.appendChild(b);
+      const all = loginLogs || [];
+      const filtered = all.filter(rec => {
+        if(qName && !(rec.username || '').toLowerCase().includes(qName)) return false;
+        if(qIP && !(rec.ip || '').toLowerCase().includes(qIP)) return false;
+        if(qDay && rec.day_name !== qDay) return false;
+        if(qDate && !(rec.date_str || '').toLowerCase().includes(qDate)) return false;
+        if(qTime && !(rec.time_str || '').toLowerCase().includes(qTime)) return false;
+        if(qBan){
+          const bi = getBanInfo(rec);
+          if(qBan === 'banned' && !bi) return false;
+          if(qBan === 'unbanned' && bi) return false;
+          if(qBan !== 'banned' && qBan !== 'unbanned'){
+            if(!bi || !(bi.duration_label || '').includes(qBan)) return false;
+          }
+        }
+        return true;
       });
 
-      tr.appendChild(actTd);
-      tb.appendChild(tr);
+      cntInfo.textContent = 'Afișate ' + filtered.length + ' din ' + all.length + ' logări.';
+      tb.innerHTML = '';
+      filtered.slice(0, 250).forEach(rec => {
+        const bi = getBanInfo(rec);
+        const tr = document.createElement('tr');
+        tr.innerHTML = '<td><strong>' + escapeHtml(rec.username) + '</strong> <span class="badge r-' + rec.role + '">' + rLabel(rec.role) + '</span>' + (bi ? ' <span class="badge r-admin">BLOCAT: ' + escapeHtml(bi.duration_label) + '</span>' : '') + '</td>'
+          + '<td>' + escapeHtml(rec.ip) + '</td>'
+          + '<td>' + escapeHtml(rec.day_name) + '</td>'
+          + '<td>' + escapeHtml(rec.date_str) + '</td>'
+          + '<td>' + escapeHtml(rec.time_str) + '</td>';
+
+        const actTd = document.createElement('td');
+        actTd.style.display = 'flex';
+        actTd.style.gap = '3px';
+        actTd.style.flexWrap = 'wrap';
+
+        [['24h','24h/1z'],['72h','72h/3z'],['336h','336h/14z'],['720h','720h/30z'],['perm','Perm']].forEach(([dKey, dLbl]) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'btn-d btn-xs';
+          b.textContent = dLbl;
+          b.onclick = () => {
+            send('mod_action', {action:'ban', targetType:'username', username: rec.username, duration: dKey});
+            setTimeout(() => { send('refresh_admin_data', {}); setTimeout(drawLogs, 250); }, 300);
+          };
+          actTd.appendChild(b);
+        });
+
+        tr.appendChild(actTd);
+        tb.appendChild(tr);
+      });
+      if(filtered.length === 0){
+        tb.innerHTML = '<tr><td colspan="6" class="hint">Nicio logare nu corespunde filtrelor selectate.</td></tr>';
+      }
+    };
+
+    fBar.querySelectorAll('input,select').forEach(el => {
+      el.addEventListener('input', drawLogs);
+      el.addEventListener('change', drawLogs);
     });
-    container.appendChild(tbl);
+    fBar.querySelector('#fLogReset').onclick = () => {
+      fBar.querySelectorAll('input').forEach(i => i.value = '');
+      fBar.querySelectorAll('select').forEach(s => s.value = '');
+      drawLogs();
+    };
+    drawLogs();
 
     const hBan = document.createElement('h4');
     hBan.textContent = 'Persoane / IP-uri blocate — Deblocare';
@@ -7590,6 +8210,8 @@ function handleWSMessage(ev){
       document.getElementById('autoTrackAdminBox').classList.remove('hidden');
       document.getElementById('openAdminWinBtn').classList.remove('hidden');
       document.getElementById('openAuditPageBtn').classList.remove('hidden');
+      document.getElementById('openMultiIPBtn').classList.remove('hidden');
+      if(isFounder()) document.getElementById('openFounderIPBtn').classList.remove('hidden');
       document.getElementById('adminRoomCreator').classList.remove('hidden');
       document.querySelectorAll('.admin-only-dur').forEach(el => el.classList.remove('hidden'));
       renderStaffKeys(pkt.data.staffKeys);
@@ -8106,6 +8728,413 @@ if(adminSecret){
   document.getElementById('secInput').value = adminSecret;
   loadAudit();
 }
+</script>
+</body>
+</html>`))
+
+
+var multiIPHTMLTemplate = template.Must(template.New("multi_ip").Parse(`<!DOCTYPE html>
+<html lang="ro">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Utilizatori Multi-IP — Haimana Radio</title>
+<style>
+:root{--bg:#0b0e14;--p:#141923;--p2:#1f2634;--t:#f5f7fb;--m:#a5b0c2;--a:#ff5500;--b:rgba(255,255,255,0.12);--d:#e03131;--ok:#2f9e44;--w:#f08c00}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--t);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:1200px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.head,.card{background:var(--p);border:1px solid var(--b);border-radius:12px;padding:14px 18px}
+.head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
+h1{margin:0 0 4px;font-size:1.25rem;color:#ffb38a}
+.hint{font-size:.82rem;color:var(--m)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input,select{background:var(--p2);border:1px solid var(--b);color:var(--t);padding:7px 10px;border-radius:8px;font-size:.86rem}
+button{cursor:pointer;border:none;border-radius:8px;font-weight:600;padding:7px 12px;font-size:.82rem}
+.btn-p{background:var(--a);color:#fff}.btn-g{background:var(--p2);color:var(--t);border:1px solid var(--b)}
+table{width:100%;border-collapse:collapse;font-size:.8rem;margin-top:8px;display:block;overflow-x:auto;white-space:nowrap}
+th,td{border:1px solid var(--b);padding:6px 8px;text-align:left}
+th{background:rgba(255,255,255,0.05)}
+.badge{font-size:.7rem;padding:2px 7px;border-radius:999px;font-weight:700}
+.r-founder{background:linear-gradient(90deg,#ffd43b,#ff922b);color:#1a1200}.r-admin{background:var(--a);color:#fff}.r-moderator{background:#1c7ed6;color:#fff}.r-listener{background:#20c997;color:#052e22}.r-user{background:#343c4e;color:#d0d7e2}
+.alert-row{background:rgba(224,49,49,0.18)}
+.pill-alert{background:var(--d);color:#fff;font-size:.7rem;padding:2px 7px;border-radius:999px;font-weight:800}
+.hidden{display:none!important}
+.err{color:#ff7b7b;font-size:.85rem;margin-top:6px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div>
+      <h1>🌐 Utilizatori cu Mai Multe IP-uri (Admini & Fondator)</h1>
+      <div class="hint">Afișează toți utilizatorii care au folosit 2 sau mai multe IP-uri distincte, grupați pe săptămână sau pe lună.</div>
+    </div>
+    <div class="row">
+      <button id="refreshBtn" class="btn-p hidden" type="button">🔄 Actualizează</button>
+      <a href="/" class="btn-g" style="text-decoration:none;padding:7px 12px;border-radius:8px;font-size:.82rem;font-weight:600">← Înapoi la Chat</a>
+    </div>
+  </div>
+
+  <div id="authCard" class="card">
+    <div class="row">
+      <input id="secInput" type="password" placeholder="Introdu cheia de Admin / Fondator..." style="min-width:260px" />
+      <button id="authBtn" class="btn-p" type="button">🔑 Autentificare</button>
+    </div>
+    <div id="authErr" class="err"></div>
+  </div>
+
+  <div id="contentArea" class="card hidden">
+    <div class="row" style="margin-bottom:10px">
+      <button id="btnWeek" class="btn-p" type="button">📅 Săptămânal</button>
+      <button id="btnMonth" class="btn-g" type="button">🗓️ Lunar</button>
+      <select id="keySelect"></select>
+      <input id="searchInp" type="text" placeholder="🔍 Caută după Nume sau IP..." style="flex:1;min-width:200px" />
+    </div>
+    <div id="periodLbl" class="hint" style="margin-bottom:6px"></div>
+    <table>
+      <thead><tr><th>Utilizator</th><th>Grad</th><th>Nr. IP-uri distincte</th><th>Lista IP-urilor folosite</th><th>Ultima logare</th><th>Alertă</th></tr></thead>
+      <tbody id="tblBody"></tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+let adminSecret = '';
+try { adminSecret = sessionStorage.getItem('haimana_audit_secret') || ''; } catch(_){}
+let curPeriod = 'week';
+let curKey = '';
+let lastData = null;
+
+function esc(s){return String(s||'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');}
+
+function drawTable(){
+  if(!lastData) return;
+  const q = document.getElementById('searchInp').value.trim().toLowerCase();
+  const tb = document.getElementById('tblBody');
+  tb.innerHTML = '';
+  const list = (lastData.users || []).filter(u => {
+    if(!q) return true;
+    if((u.username || '').toLowerCase().includes(q)) return true;
+    return (u.ip_usages || []).some(x => (x.ip || '').toLowerCase().includes(q));
+  });
+  list.forEach(u => {
+    const tr = document.createElement('tr');
+    if(u.high_alert) tr.className = 'alert-row';
+    const ips = (u.ip_usages || []).map(x => esc(x.ip) + ' (' + x.count + 'x)').join(', ');
+    tr.innerHTML = '<td><strong>' + esc(u.username) + '</strong></td>'
+      + '<td><span class="badge r-' + esc(u.role) + '">' + esc(u.role) + '</span></td>'
+      + '<td><strong>' + u.unique_ip_count + '</strong></td>'
+      + '<td>' + ips + '</td>'
+      + '<td>' + esc(u.last_seen) + '</td>'
+      + '<td>' + (u.high_alert ? '<span class="pill-alert">🚨 >3 schimbări/zi (' + u.max_daily_changes + ')</span>' : '—') + '</td>';
+    tb.appendChild(tr);
+  });
+  if(list.length === 0){
+    tb.innerHTML = '<tr><td colspan="6" class="hint">Niciun utilizator cu mai multe IP-uri în această perioadă.</td></tr>';
+  }
+}
+
+async function loadData(){
+  const errEl = document.getElementById('authErr');
+  errEl.textContent = '';
+  try{
+    const url = '/api/admin/multi-ip/data?period=' + encodeURIComponent(curPeriod) + '&key=' + encodeURIComponent(curKey);
+    const resp = await fetch(url, {headers: {'X-Admin-Secret': adminSecret}});
+    const res = await resp.json();
+    if(!resp.ok || !res.ok){
+      errEl.textContent = res.error || 'Acces respins.';
+      document.getElementById('authCard').classList.remove('hidden');
+      document.getElementById('contentArea').classList.add('hidden');
+      document.getElementById('refreshBtn').classList.add('hidden');
+      return;
+    }
+    document.getElementById('authCard').classList.add('hidden');
+    document.getElementById('contentArea').classList.remove('hidden');
+    document.getElementById('refreshBtn').classList.remove('hidden');
+    lastData = res.data;
+    curKey = lastData.period_key;
+    document.getElementById('periodLbl').textContent = 'Perioadă selectată: ' + lastData.period_label;
+
+    const sel = document.getElementById('keySelect');
+    const opts = curPeriod === 'month' ? (lastData.available_months || []) : (lastData.available_weeks || []);
+    sel.innerHTML = '';
+    opts.forEach(k => {
+      const o = document.createElement('option');
+      o.value = k; o.textContent = k;
+      if(k === curKey) o.selected = true;
+      sel.appendChild(o);
+    });
+    drawTable();
+  } catch(_){ errEl.textContent = 'Eroare de conexiune la server.'; }
+}
+
+document.getElementById('authBtn').onclick = () => {
+  adminSecret = document.getElementById('secInput').value.trim();
+  try { sessionStorage.setItem('haimana_audit_secret', adminSecret); } catch(_){}
+  loadData();
+};
+document.getElementById('refreshBtn').onclick = loadData;
+document.getElementById('btnWeek').onclick = () => { curPeriod='week'; curKey=''; document.getElementById('btnWeek').className='btn-p'; document.getElementById('btnMonth').className='btn-g'; loadData(); };
+document.getElementById('btnMonth').onclick = () => { curPeriod='month'; curKey=''; document.getElementById('btnMonth').className='btn-p'; document.getElementById('btnWeek').className='btn-g'; loadData(); };
+document.getElementById('keySelect').onchange = (e) => { curKey = e.target.value; loadData(); };
+document.getElementById('searchInp').addEventListener('input', drawTable);
+if(adminSecret){ document.getElementById('secInput').value = adminSecret; loadData(); }
+</script>
+</body>
+</html>`))
+
+var founderIPWatchHTMLTemplate = template.Must(template.New("founder_ip_watch").Parse(`<!DOCTYPE html>
+<html lang="ro">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>👑 Monitorizare Schimbări IP (Doar Fondator) — Haimana Radio</title>
+<style>
+:root{--bg:#0b0e14;--p:#141923;--p2:#1f2634;--t:#f5f7fb;--m:#a5b0c2;--a:#ff5500;--b:rgba(255,255,255,0.12);--d:#e03131;--ok:#2f9e44;--w:#f08c00}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--t);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:1240px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.head,.card{background:var(--p);border:1px solid var(--b);border-radius:12px;padding:14px 18px}
+.head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
+h1{margin:0 0 4px;font-size:1.25rem;color:#ffd43b}
+.hint{font-size:.82rem;color:var(--m)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input,select{background:var(--p2);border:1px solid var(--b);color:var(--t);padding:7px 10px;border-radius:8px;font-size:.86rem}
+button{cursor:pointer;border:none;border-radius:8px;font-weight:600;padding:7px 12px;font-size:.82rem}
+.btn-p{background:var(--a);color:#fff}.btn-g{background:var(--p2);color:var(--t);border:1px solid var(--b)}.btn-ok{background:var(--ok);color:#fff}.btn-w{background:var(--w);color:#111}
+table{width:100%;border-collapse:collapse;font-size:.8rem;margin-top:8px;display:block;overflow-x:auto;white-space:nowrap}
+th,td{border:1px solid var(--b);padding:6px 8px;text-align:left;vertical-align:top}
+th{background:rgba(255,255,255,0.05)}
+.badge{font-size:.7rem;padding:2px 7px;border-radius:999px;font-weight:700}
+.r-founder{background:linear-gradient(90deg,#ffd43b,#ff922b);color:#1a1200}.r-admin{background:var(--a);color:#fff}.r-moderator{background:#1c7ed6;color:#fff}.r-listener{background:#20c997;color:#052e22}.r-user{background:#343c4e;color:#d0d7e2}
+.alert-row{background:rgba(224,49,49,0.2)}
+.pill-alert{background:var(--d);color:#fff;font-size:.7rem;padding:2px 7px;border-radius:999px;font-weight:800}
+.tl-box{background:rgba(0,0,0,0.3);border:1px solid var(--b);border-radius:8px;padding:6px 8px;margin-top:6px;white-space:normal;font-size:.75rem;max-width:460px}
+.hidden{display:none!important}
+.err{color:#ff7b7b;font-size:.85rem;margin-top:6px}
+.ok-msg{color:#8ce99a;font-size:.82rem}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div>
+      <h1>👑 Monitorizare Schimbări IP & Clone (Strict Fondator)</h1>
+      <div class="hint">Exportul CSV se salvează automat în folderul primar <strong>exports_ip_monitor</strong> cu subdosare lunare (<strong>AAAA-LL</strong>).</div>
+    </div>
+    <div class="row">
+      <button id="exportNowBtn" class="btn-ok hidden" type="button">💾 Salvează Export Automat Acum</button>
+      <button id="dlCsvBtn" class="btn-w hidden" type="button">⬇️ Descarcă CSV</button>
+      <button id="refreshBtn" class="btn-p hidden" type="button">🔄 Actualizează</button>
+      <a href="/" class="btn-g" style="text-decoration:none;padding:7px 12px;border-radius:8px;font-size:.82rem;font-weight:600">← Înapoi la Chat</a>
+    </div>
+  </div>
+
+  <div id="authCard" class="card">
+    <div class="row">
+      <input id="secInput" type="password" placeholder="Introdu cheia de Fondator..." style="min-width:260px" />
+      <button id="authBtn" class="btn-p" type="button">👑 Autentificare Fondator</button>
+    </div>
+    <div id="authErr" class="err"></div>
+  </div>
+
+  <div id="contentArea" class="card hidden">
+    <div class="row" style="margin-bottom:10px">
+      <button id="tabChanges" class="btn-p" type="button">🔄 Schimbări de IP</button>
+      <button id="tabClones" class="btn-g" type="button">👥 Clone pe Același IP</button>
+      <span style="width:12px"></span>
+      <button id="btnWeek" class="btn-p" type="button">📅 Pe Săptămână</button>
+      <button id="btnMonth" class="btn-g" type="button">🗓️ Pe Lună</button>
+      <select id="keySelect"></select>
+      <input id="searchInp" type="text" placeholder="🔍 Caută Nume sau IP..." style="flex:1;min-width:180px" />
+    </div>
+    <div id="statusMsg" class="ok-msg"></div>
+    <div id="periodLbl" class="hint" style="margin-bottom:6px"></div>
+
+    <div id="changesPanel">
+      <table>
+        <thead><tr><th>Utilizator</th><th>Grad</th><th>Nr. IP-uri</th><th>Schimbări IP</th><th>Total Logări</th><th>Utilizare per IP</th><th>Alertă (&gt;3/zi)</th><th>Istoric Schimbări</th></tr></thead>
+        <tbody id="changesBody"></tbody>
+      </table>
+    </div>
+
+    <div id="clonesPanel" class="hidden">
+      <table>
+        <thead><tr><th>IP Comun</th><th>Nr. Conturi</th><th>Utilizatori care au folosit acest IP</th><th>Ultima activitate</th></tr></thead>
+        <tbody id="clonesBody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+let founderSecret = '';
+try { founderSecret = sessionStorage.getItem('haimana_audit_secret') || ''; } catch(_){}
+let curPeriod = 'week';
+let curKey = '';
+let curTab = 'changes';
+let lastData = null;
+
+function esc(s){return String(s||'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');}
+
+function drawView(){
+  if(!lastData) return;
+  const q = document.getElementById('searchInp').value.trim().toLowerCase();
+
+  // Changes table
+  const cb = document.getElementById('changesBody');
+  cb.innerHTML = '';
+  const uList = (lastData.users || []).filter(u => {
+    if(!q) return true;
+    if((u.username || '').toLowerCase().includes(q)) return true;
+    return (u.ip_usages || []).some(x => (x.ip || '').toLowerCase().includes(q));
+  });
+  uList.forEach(u => {
+    const tr = document.createElement('tr');
+    if(u.high_alert) tr.className = 'alert-row';
+    const ips = (u.ip_usages || []).map(x => esc(x.ip) + ' (<strong>' + x.count + 'x</strong>)').join('<br>');
+    tr.innerHTML = '<td><strong>' + esc(u.username) + '</strong></td>'
+      + '<td><span class="badge r-' + esc(u.role) + '">' + esc(u.role) + '</span></td>'
+      + '<td><strong>' + u.unique_ip_count + '</strong></td>'
+      + '<td><strong>' + u.changes_count + '</strong></td>'
+      + '<td>' + u.total_logins + '</td>'
+      + '<td>' + ips + '</td>'
+      + '<td>' + (u.high_alert ? '<span class="pill-alert">🚨 >3/zi (max ' + u.max_daily_changes + ')</span>' : 'Normal (max ' + u.max_daily_changes + '/zi)') + '</td>';
+
+    const tlTd = document.createElement('td');
+    const tl = u.timeline || [];
+    if(tl.length === 0){
+      tlTd.textContent = '—';
+    } else {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn-g';
+      btn.style.padding = '3px 8px'; btn.style.fontSize = '.72rem';
+      btn.textContent = '📜 Vezi (' + tl.length + ')';
+      const box = document.createElement('div');
+      box.className = 'tl-box hidden';
+      box.innerHTML = tl.map(ev => esc(ev.date_str + ' ' + ev.time_str) + ': <code>' + esc(ev.from_ip) + '</code> → <code>' + esc(ev.to_ip) + '</code>').join('<br>');
+      btn.onclick = () => box.classList.toggle('hidden');
+      tlTd.append(btn, box);
+    }
+    tr.appendChild(tlTd);
+    cb.appendChild(tr);
+  });
+  if(uList.length === 0){
+    cb.innerHTML = '<tr><td colspan="8" class="hint">Nicio schimbare de IP înregistrată în această perioadă.</td></tr>';
+  }
+
+  // Clones table
+  const clb = document.getElementById('clonesBody');
+  clb.innerHTML = '';
+  const clList = (lastData.clones || []).filter(cl => {
+    if(!q) return true;
+    if((cl.ip || '').toLowerCase().includes(q)) return true;
+    return (cl.users || []).some(u => (u.username || '').toLowerCase().includes(q));
+  });
+  clList.forEach(cl => {
+    const tr = document.createElement('tr');
+    const us = (cl.users || []).map(u => '<strong>' + esc(u.username) + '</strong> <span class="badge r-' + esc(u.role) + '">' + esc(u.role) + '</span> (' + u.count + 'x)').join(', ');
+    tr.innerHTML = '<td><strong>' + esc(cl.ip) + '</strong></td>'
+      + '<td><strong>' + cl.user_count + '</strong></td>'
+      + '<td>' + us + '</td>'
+      + '<td>' + esc(cl.last_seen) + '</td>';
+    clb.appendChild(tr);
+  });
+  if(clList.length === 0){
+    clb.innerHTML = '<tr><td colspan="4" class="hint">Nu există conturi multiple (clone) pe același IP în această perioadă.</td></tr>';
+  }
+}
+
+async function loadData(){
+  const errEl = document.getElementById('authErr');
+  errEl.textContent = '';
+  try{
+    const url = '/api/founder/ip-watch/data?period=' + encodeURIComponent(curPeriod) + '&key=' + encodeURIComponent(curKey);
+    const resp = await fetch(url, {headers: {'X-Founder-Secret': founderSecret}});
+    const res = await resp.json();
+    if(!resp.ok || !res.ok){
+      errEl.textContent = res.error || 'Acces strict rezervat Fondatorului.';
+      document.getElementById('authCard').classList.remove('hidden');
+      document.getElementById('contentArea').classList.add('hidden');
+      document.getElementById('refreshBtn').classList.add('hidden');
+      document.getElementById('dlCsvBtn').classList.add('hidden');
+      document.getElementById('exportNowBtn').classList.add('hidden');
+      return;
+    }
+    document.getElementById('authCard').classList.add('hidden');
+    document.getElementById('contentArea').classList.remove('hidden');
+    document.getElementById('refreshBtn').classList.remove('hidden');
+    document.getElementById('dlCsvBtn').classList.remove('hidden');
+    document.getElementById('exportNowBtn').classList.remove('hidden');
+    lastData = res.data;
+    curKey = lastData.period_key;
+    document.getElementById('periodLbl').textContent = 'Perioadă: ' + lastData.period_label + ' • Dosar export automat: ' + lastData.export_folder;
+
+    const sel = document.getElementById('keySelect');
+    const opts = curPeriod === 'month' ? (lastData.available_months || []) : (lastData.available_weeks || []);
+    sel.innerHTML = '';
+    opts.forEach(k => {
+      const o = document.createElement('option');
+      o.value = k; o.textContent = k;
+      if(k === curKey) o.selected = true;
+      sel.appendChild(o);
+    });
+    drawView();
+  } catch(_){ errEl.textContent = 'Eroare de conexiune la server.'; }
+}
+
+document.getElementById('authBtn').onclick = () => {
+  founderSecret = document.getElementById('secInput').value.trim();
+  try { sessionStorage.setItem('haimana_audit_secret', founderSecret); } catch(_){}
+  loadData();
+};
+document.getElementById('refreshBtn').onclick = loadData;
+document.getElementById('tabChanges').onclick = () => {
+  curTab = 'changes';
+  document.getElementById('tabChanges').className = 'btn-p';
+  document.getElementById('tabClones').className = 'btn-g';
+  document.getElementById('changesPanel').classList.remove('hidden');
+  document.getElementById('clonesPanel').classList.add('hidden');
+};
+document.getElementById('tabClones').onclick = () => {
+  curTab = 'clones';
+  document.getElementById('tabClones').className = 'btn-p';
+  document.getElementById('tabChanges').className = 'btn-g';
+  document.getElementById('clonesPanel').classList.remove('hidden');
+  document.getElementById('changesPanel').classList.add('hidden');
+};
+document.getElementById('btnWeek').onclick = () => { curPeriod='week'; curKey=''; document.getElementById('btnWeek').className='btn-p'; document.getElementById('btnMonth').className='btn-g'; loadData(); };
+document.getElementById('btnMonth').onclick = () => { curPeriod='month'; curKey=''; document.getElementById('btnMonth').className='btn-p'; document.getElementById('btnWeek').className='btn-g'; loadData(); };
+document.getElementById('keySelect').onchange = (e) => { curKey = e.target.value; loadData(); };
+document.getElementById('searchInp').addEventListener('input', drawView);
+
+document.getElementById('exportNowBtn').onclick = async () => {
+  const st = document.getElementById('statusMsg');
+  st.textContent = 'Se salvează fișierele CSV...';
+  try{
+    const resp = await fetch('/api/founder/ip-watch/export-now', {method:'POST', headers:{'X-Founder-Secret': founderSecret}});
+    const res = await resp.json();
+    st.textContent = res.ok ? ('✅ Export CSV salvat automat în: ' + res.folder) : (res.error || 'Eroare la salvare.');
+  } catch(_){ st.textContent = 'Eroare de rețea.'; }
+};
+
+document.getElementById('dlCsvBtn').onclick = async () => {
+  const url = '/api/founder/ip-watch/csv?period=' + encodeURIComponent(curPeriod) + '&key=' + encodeURIComponent(curKey) + '&tab=' + encodeURIComponent(curTab);
+  try{
+    const resp = await fetch(url, {headers: {'X-Founder-Secret': founderSecret}});
+    if(!resp.ok){ alert('Nu s-a putut descărca CSV.'); return; }
+    const blob = await resp.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = (curTab === 'clones' ? 'clone_ip_' : 'schimbari_ip_') + curPeriod + '_' + curKey + '.csv';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  } catch(_){}
+};
+
+if(founderSecret){ document.getElementById('secInput').value = founderSecret; loadData(); }
 </script>
 </body>
 </html>`))
