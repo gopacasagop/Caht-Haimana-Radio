@@ -16,8 +16,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"regexp"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/gorilla/websocket"
 	_ "modernc.org/sqlite"
@@ -209,6 +211,62 @@ type ReviewItem struct {
 	CreatedAt    int64  `json:"created_at"`
 }
 
+type SongVoteSummary struct {
+	Song     string `json:"song"`
+	Likes    int    `json:"likes"`
+	Dislikes int    `json:"dislikes"`
+}
+
+type PollOption struct {
+	Index int    `json:"index"`
+	Text  string `json:"text"`
+	Votes int    `json:"votes"`
+	Pct   int    `json:"pct"`
+}
+
+type ActivePoll struct {
+	ID         int64        `json:"id"`
+	Question   string       `json:"question"`
+	CreatedBy  string       `json:"created_by"`
+	TotalVotes int          `json:"total_votes"`
+	Options    []PollOption `json:"options"`
+	Active     bool         `json:"active"`
+}
+
+type ScheduleItem struct {
+	ID        int64  `json:"id"`
+	DayName   string `json:"day_name"`
+	TimeRange string `json:"time_range"`
+	ShowName  string `json:"show_name"`
+	DJName    string `json:"dj_name"`
+}
+
+type RadioBot struct {
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Message     string `json:"message"`
+	IntervalMin int    `json:"interval_min"`
+	Enabled     bool   `json:"enabled"`
+	LastSentAt  int64  `json:"last_sent_at"`
+}
+
+type PrivateMsg struct {
+	ID        int64  `json:"id"`
+	Sender    string `json:"sender"`
+	Recipient string `json:"recipient"`
+	Text      string `json:"text"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+type ActiveTrivia struct {
+	Active    bool   `json:"active"`
+	Question  string `json:"question"`
+	Answer    string `json:"-"`
+	Points    int    `json:"points"`
+	CreatedBy string `json:"created_by"`
+	CreatedAt int64  `json:"created_at"`
+}
+
 type UserInfo struct {
 	ID        string `json:"id"`
 	Username  string `json:"username"`
@@ -288,6 +346,7 @@ type Hub struct {
 	vaultDir     string
 	avatarsDir   string
 	exportsDir   string
+	backupsDir   string
 	cfg          Config
 	clients      map[*Client]bool
 	mutedUntil   map[string]int64
@@ -298,8 +357,13 @@ type Hub struct {
 	pinnedMsg    string
 	autoTrackSec int
 	autoTrackFP  string
-	lastTrackSig string
-	upgrader     websocket.Upgrader
+	lastTrackSig  string
+	djOnAir       string
+	antiLink      bool
+	antiCaps      bool
+	lockdownRooms map[int64]bool
+	activeTrivia  *ActiveTrivia
+	upgrader      websocket.Upgrader
 }
 
 func main() {
@@ -313,10 +377,12 @@ func main() {
 	vaultDir := filepath.Join(baseDir, "vault_5gb")
 	avatarsDir := filepath.Join(baseDir, "avatars")
 	exportsDir := filepath.Join(baseDir, "exports_ip_monitor")
+	backupsDir := filepath.Join(baseDir, "backups")
 	_ = os.MkdirAll(transfersDir, 0755)
 	_ = os.MkdirAll(vaultDir, 0755)
 	_ = os.MkdirAll(avatarsDir, 0755)
 	_ = os.MkdirAll(exportsDir, 0755)
+	_ = os.MkdirAll(backupsDir, 0755)
 
 	dbPath := filepath.Join(baseDir, "haimana_chat.db")
 	db, err := sql.Open("sqlite", dbPath)
@@ -336,8 +402,10 @@ func main() {
 		transfersDir: transfersDir,
 		vaultDir:     vaultDir,
 		avatarsDir:   avatarsDir,
-		exportsDir:   exportsDir,
-		cfg:          cfg,
+		exportsDir:    exportsDir,
+		backupsDir:    backupsDir,
+		lockdownRooms: make(map[int64]bool),
+		cfg:           cfg,
 		clients:      make(map[*Client]bool),
 		mutedUntil:   make(map[string]int64),
 		badWordAlert: make(map[string]int64),
@@ -360,6 +428,8 @@ func main() {
 	go hub.weeklyStatsWorker()
 	go hub.muteExpiryWorker()
 	go hub.autoExportWorker()
+	go hub.radioBotsWorker()
+	go hub.dailyBackupWorker()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", hub.handleChatPage)
@@ -672,6 +742,62 @@ func initDB(db *sql.DB, defaultSlow int) error {
 			founder_reply TEXT DEFAULT '',
 			created_at INTEGER NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS song_votes (
+			week_key TEXT NOT NULL,
+			song_title TEXT NOT NULL,
+			username TEXT NOT NULL,
+			vote INTEGER NOT NULL,
+			created_at INTEGER NOT NULL,
+			PRIMARY KEY (week_key, song_title, username)
+		);
+		CREATE TABLE IF NOT EXISTS polls (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			question TEXT NOT NULL,
+			options_json TEXT NOT NULL,
+			created_by TEXT NOT NULL,
+			active INTEGER NOT NULL DEFAULT 1,
+			created_at INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS poll_votes (
+			poll_id INTEGER NOT NULL,
+			username TEXT NOT NULL,
+			option_idx INTEGER NOT NULL,
+			PRIMARY KEY (poll_id, username)
+		);
+		CREATE TABLE IF NOT EXISTS radio_schedule (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			day_name TEXT NOT NULL,
+			time_range TEXT NOT NULL,
+			show_name TEXT NOT NULL,
+			dj_name TEXT NOT NULL,
+			created_at INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS radio_bots (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			message TEXT NOT NULL,
+			interval_min INTEGER NOT NULL DEFAULT 30,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			last_sent_at INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS private_messages (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			sender TEXT NOT NULL,
+			recipient TEXT NOT NULL,
+			text TEXT NOT NULL,
+			created_at INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS user_ignores (
+			username TEXT NOT NULL,
+			ignored_user TEXT NOT NULL,
+			PRIMARY KEY (username, ignored_user)
+		);
+		CREATE TABLE IF NOT EXISTS user_profiles (
+			username TEXT PRIMARY KEY,
+			status_text TEXT DEFAULT '',
+			updated_at INTEGER NOT NULL
+		);
 	`)
 	if err != nil {
 		return err
@@ -864,6 +990,10 @@ func (h *Hub) loadStateFromDB() {
 	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'pinned_msg'`).Scan(&pin)
 	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'auto_track_sec'`).Scan(&autoSecStr)
 	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'auto_track_file'`).Scan(&autoFP)
+	var djStr, alStr, acStr string
+	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'dj_on_air'`).Scan(&djStr)
+	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'anti_link'`).Scan(&alStr)
+	_ = h.db.QueryRow(`SELECT value FROM settings WHERE key = 'anti_caps'`).Scan(&acStr)
 
 	autoSec := 1
 	if n, err := strconv.Atoi(autoSecStr); err == nil && n >= 1 && n <= 30 {
@@ -891,6 +1021,9 @@ func (h *Hub) loadStateFromDB() {
 	h.autoTrackSec = autoSec
 	h.autoTrackFP = autoFP
 	h.songHistory = hist
+	h.djOnAir = djStr
+	h.antiLink = (alStr == "1")
+	h.antiCaps = (acStr == "1")
 	h.mu.Unlock()
 }
 
@@ -1802,6 +1935,7 @@ func (h *Hub) addSongsToHistory(songs []string, setFirstAsNowPlaying bool) {
 	h.broadcast("music_update", map[string]any{
 		"nowPlaying":  np,
 		"songHistory": histCopy,
+		"songVotes":   h.getCurrentSongVotes(),
 	})
 }
 
@@ -3538,6 +3672,269 @@ func (h *Hub) handleFounderIPWatchCSV(w http.ResponseWriter, r *http.Request) {
 	cw.Flush()
 }
 
+
+var linkDetectRe = regexp.MustCompile(`(?i)(https?://|www\.|[a-z0-9\-]+\.(ro|com|net|org|eu|info|tk|ml|ga|cf|gq|xyz|tv|me|gg|io|ly)(/|\b)|t\.me/|discord\.gg/)`)
+
+func containsExternalLink(s string) bool {
+	return linkDetectRe.MatchString(s)
+}
+
+func isExcessiveCaps(s string) bool {
+	var letters, uppers int
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			letters++
+			if unicode.IsUpper(r) {
+				uppers++
+			}
+		}
+	}
+	return letters >= 10 && float64(uppers)/float64(letters) >= 0.75
+}
+
+func (h *Hub) getCurrentSongVotes() SongVoteSummary {
+	h.mu.RLock()
+	song := strings.TrimSpace(h.nowPlaying)
+	h.mu.RUnlock()
+	if song == "" {
+		return SongVoteSummary{}
+	}
+	curKey, _, _, _ := currentAndPrevWeek()
+	var likes, dislikes int
+	_ = h.db.QueryRow(`SELECT COUNT(*) FROM song_votes WHERE week_key = ? AND song_title = ? AND vote = 1`, curKey, song).Scan(&likes)
+	_ = h.db.QueryRow(`SELECT COUNT(*) FROM song_votes WHERE week_key = ? AND song_title = ? AND vote = -1`, curKey, song).Scan(&dislikes)
+	return SongVoteSummary{Song: song, Likes: likes, Dislikes: dislikes}
+}
+
+func (h *Hub) getWeeklyTopSongs() []SongVoteSummary {
+	curKey, _, _, _ := currentAndPrevWeek()
+	rows, err := h.db.Query(`
+		SELECT song_title,
+		       SUM(CASE WHEN vote = 1 THEN 1 ELSE 0 END) AS likes,
+		       SUM(CASE WHEN vote = -1 THEN 1 ELSE 0 END) AS dislikes
+		FROM song_votes
+		WHERE week_key = ?
+		GROUP BY song_title
+		ORDER BY likes DESC, dislikes ASC
+		LIMIT 20
+	`, curKey)
+	if err != nil {
+		return []SongVoteSummary{}
+	}
+	defer rows.Close()
+	var list []SongVoteSummary
+	for rows.Next() {
+		var s SongVoteSummary
+		if err := rows.Scan(&s.Song, &s.Likes, &s.Dislikes); err == nil {
+			list = append(list, s)
+		}
+	}
+	if list == nil {
+		return []SongVoteSummary{}
+	}
+	return list
+}
+
+func (h *Hub) getActivePoll() *ActivePoll {
+	var id int64
+	var q, optJSON, by string
+	err := h.db.QueryRow(`SELECT id, question, options_json, created_by FROM polls WHERE active = 1 ORDER BY id DESC LIMIT 1`).Scan(&id, &q, &optJSON, &by)
+	if err != nil {
+		return nil
+	}
+	var rawOpts []string
+	_ = json.Unmarshal([]byte(optJSON), &rawOpts)
+	if len(rawOpts) == 0 {
+		return nil
+	}
+	counts := make([]int, len(rawOpts))
+	total := 0
+	if rows, err := h.db.Query(`SELECT option_idx, COUNT(*) FROM poll_votes WHERE poll_id = ? GROUP BY option_idx`, id); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var idx, cnt int
+			if err := rows.Scan(&idx, &cnt); err == nil && idx >= 0 && idx < len(counts) {
+				counts[idx] = cnt
+				total += cnt
+			}
+		}
+	}
+	opts := make([]PollOption, 0, len(rawOpts))
+	for i, txt := range rawOpts {
+		pct := 0
+		if total > 0 {
+			pct = (counts[i] * 100) / total
+		}
+		opts = append(opts, PollOption{Index: i, Text: txt, Votes: counts[i], Pct: pct})
+	}
+	return &ActivePoll{ID: id, Question: q, CreatedBy: by, TotalVotes: total, Options: opts, Active: true}
+}
+
+func (h *Hub) getRadioSchedule() []ScheduleItem {
+	rows, err := h.db.Query(`SELECT id, day_name, time_range, show_name, dj_name FROM radio_schedule ORDER BY id ASC`)
+	if err != nil {
+		return []ScheduleItem{}
+	}
+	defer rows.Close()
+	var list []ScheduleItem
+	for rows.Next() {
+		var it ScheduleItem
+		if err := rows.Scan(&it.ID, &it.DayName, &it.TimeRange, &it.ShowName, &it.DJName); err == nil {
+			list = append(list, it)
+		}
+	}
+	if list == nil {
+		return []ScheduleItem{}
+	}
+	return list
+}
+
+func (h *Hub) getRadioBots() []RadioBot {
+	rows, err := h.db.Query(`SELECT id, name, message, interval_min, enabled, last_sent_at FROM radio_bots ORDER BY id ASC`)
+	if err != nil {
+		return []RadioBot{}
+	}
+	defer rows.Close()
+	var list []RadioBot
+	for rows.Next() {
+		var b RadioBot
+		var en int
+		if err := rows.Scan(&b.ID, &b.Name, &b.Message, &b.IntervalMin, &en, &b.LastSentAt); err == nil {
+			b.Enabled = en != 0
+			list = append(list, b)
+		}
+	}
+	if list == nil {
+		return []RadioBot{}
+	}
+	return list
+}
+
+func (h *Hub) radioBotsWorker() {
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		bots := h.getRadioBots()
+		nowMs := time.Now().UnixMilli()
+		for _, b := range bots {
+			if !b.Enabled || b.IntervalMin < 1 || strings.TrimSpace(b.Message) == "" {
+				continue
+			}
+			intervalMs := int64(b.IntervalMin) * 60 * 1000
+			if b.LastSentAt == 0 || (nowMs-b.LastSentAt) >= intervalMs {
+				_, _ = h.db.Exec(`UPDATE radio_bots SET last_sent_at = ? WHERE id = ?`, nowMs, b.ID)
+				h.broadcastToRoom(1, "system_notice", map[string]any{
+					"room_id": 1,
+					"text":    "🤖 [" + b.Name + "] " + b.Message,
+				})
+			}
+		}
+	}
+}
+
+func (h *Hub) runDailyBackup() (string, error) {
+	today := time.Now().Format("2006-01-02")
+	destDir := filepath.Join(h.backupsDir, today)
+	if err := os.MkdirAll(destDir, 0755); err != nil {
+		return "", err
+	}
+	copyFile := func(srcPath, dstPath string) error {
+		in, err := os.Open(srcPath)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.Create(dstPath)
+		if err != nil {
+			return err
+		}
+		defer out.Close()
+		_, err = io.Copy(out, in)
+		return err
+	}
+	_ = copyFile(filepath.Join(h.baseDir, "haimana_chat.db"), filepath.Join(destDir, "haimana_chat.db"))
+	_ = copyFile(filepath.Join(h.baseDir, "config.txt"), filepath.Join(destDir, "config.txt"))
+
+	// Păstrăm doar ultimele 14 zile de backup
+	cutoff := time.Now().AddDate(0, 0, -14).Format("2006-01-02")
+	if entries, err := os.ReadDir(h.backupsDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() && len(e.Name()) == 10 && e.Name() < cutoff {
+				_ = os.RemoveAll(filepath.Join(h.backupsDir, e.Name()))
+			}
+		}
+	}
+	return destDir, nil
+}
+
+func (h *Hub) dailyBackupWorker() {
+	_, _ = h.runDailyBackup()
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for range ticker.C {
+		_, _ = h.runDailyBackup()
+	}
+}
+
+func (h *Hub) getUserIgnoredList(username string) []string {
+	rows, err := h.db.Query(`SELECT ignored_user FROM user_ignores WHERE LOWER(username) = LOWER(?) ORDER BY ignored_user ASC`, username)
+	if err != nil {
+		return []string{}
+	}
+	defer rows.Close()
+	var list []string
+	for rows.Next() {
+		var u string
+		if err := rows.Scan(&u); err == nil && u != "" {
+			list = append(list, u)
+		}
+	}
+	if list == nil {
+		return []string{}
+	}
+	return list
+}
+
+func (h *Hub) isIgnoredBy(recipient, sender string) bool {
+	var cnt int
+	_ = h.db.QueryRow(`SELECT COUNT(*) FROM user_ignores WHERE LOWER(username) = LOWER(?) AND LOWER(ignored_user) = LOWER(?)`, recipient, sender).Scan(&cnt)
+	return cnt > 0
+}
+
+func (h *Hub) getPrivateHistory(userA, userB string) []PrivateMsg {
+	rows, err := h.db.Query(`
+		SELECT id, sender, recipient, text, created_at
+		FROM private_messages
+		WHERE (LOWER(sender) = LOWER(?) AND LOWER(recipient) = LOWER(?))
+		   OR (LOWER(sender) = LOWER(?) AND LOWER(recipient) = LOWER(?))
+		ORDER BY id DESC LIMIT 60
+	`, userA, userB, userB, userA)
+	if err != nil {
+		return []PrivateMsg{}
+	}
+	defer rows.Close()
+	var list []PrivateMsg
+	for rows.Next() {
+		var m PrivateMsg
+		if err := rows.Scan(&m.ID, &m.Sender, &m.Recipient, &m.Text, &m.CreatedAt); err == nil {
+			list = append(list, m)
+		}
+	}
+	for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
+		list[i], list[j] = list[j], list[i]
+	}
+	if list == nil {
+		return []PrivateMsg{}
+	}
+	return list
+}
+
+func (h *Hub) getUserStatus(username string) string {
+	var st string
+	_ = h.db.QueryRow(`SELECT COALESCE(status_text,'') FROM user_profiles WHERE LOWER(username) = LOWER(?)`, username).Scan(&st)
+	return st
+}
+
 func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {
 	h.mu.RLock()
 	online := len(h.clients)
@@ -3910,6 +4307,17 @@ func (h *Hub) readPump(c *Client) {
 				"leaderboard":     h.buildLeaderboard(isStaff(c.role)),
 				"staffDirectory":  h.getStaffDirectory(),
 				"reviews":         h.getReviews(),
+				"songVotes":       h.getCurrentSongVotes(),
+				"topSongs":        h.getWeeklyTopSongs(),
+				"activePoll":      h.getActivePoll(),
+				"schedule":        h.getRadioSchedule(),
+				"djOnAir":         h.djOnAir,
+				"antiLink":        h.antiLink,
+				"antiCaps":        h.antiCaps,
+				"roomLocked":      h.lockdownRooms[c.roomID],
+				"activeTrivia":    h.activeTrivia,
+				"ignoredUsers":    h.getUserIgnoredList(c.username),
+				"myStatus":        h.getUserStatus(c.username),
 			}
 			h.mu.RLock()
 			myMuteExp := h.mutedUntil[strings.ToLower(c.username)]
@@ -3934,6 +4342,7 @@ func (h *Hub) readPump(c *Client) {
 			}
 			if c.role == "founder" {
 				payload["adminManagers"] = h.getAdminManagersList()
+				payload["radioBots"] = h.getRadioBots()
 			}
 
 			c.sendEvent("history", payload)
@@ -3942,6 +4351,393 @@ func (h *Hub) readPump(c *Client) {
 				"room_id": c.roomID,
 				"text":    c.username + " a intrat în chatul Haimana Radio.",
 			})
+
+		case "vote_song":
+			if c.username == "" {
+				continue
+			}
+			var p struct {
+				Vote int `json:"vote"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			if p.Vote != 1 && p.Vote != -1 {
+				continue
+			}
+			h.mu.RLock()
+			song := strings.TrimSpace(h.nowPlaying)
+			h.mu.RUnlock()
+			if song == "" {
+				c.sendEvent("chat_error", map[string]string{"message": "Nu există o piesă activă în emisie."})
+				continue
+			}
+			curKey, _, _, _ := currentAndPrevWeek()
+			_, _ = h.db.Exec(`INSERT OR REPLACE INTO song_votes (week_key, song_title, username, vote, created_at) VALUES (?, ?, ?, ?, ?)`,
+				curKey, song, c.username, p.Vote, time.Now().UnixMilli())
+			h.broadcast("song_votes_update", map[string]any{
+				"songVotes": h.getCurrentSongVotes(),
+				"topSongs":  h.getWeeklyTopSongs(),
+			})
+
+		case "create_poll":
+			if !isStaff(c.role) {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Staff-ul poate crea sondaje live."})
+				continue
+			}
+			var p struct {
+				Question string   `json:"question"`
+				Options  []string `json:"options"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			q := cleanText(p.Question)
+			var opts []string
+			for _, o := range p.Options {
+				t := cleanText(o)
+				if t != "" {
+					opts = append(opts, t)
+				}
+			}
+			if q == "" || len(opts) < 2 {
+				c.sendEvent("chat_error", map[string]string{"message": "Scrie întrebarea și cel puțin 2 opțiuni."})
+				continue
+			}
+			_, _ = h.db.Exec(`UPDATE polls SET active = 0 WHERE active = 1`)
+			optB, _ := json.Marshal(opts)
+			_, _ = h.db.Exec(`INSERT INTO polls (question, options_json, created_by, active, created_at) VALUES (?, ?, ?, 1, ?)`,
+				q, string(optB), c.username, time.Now().UnixMilli())
+			h.recordStaffAction(c.username, c.role, "create_poll", q, fmt.Sprintf("%d opțiuni", len(opts)))
+			h.broadcast("poll_update", h.getActivePoll())
+
+		case "vote_poll":
+			if c.username == "" {
+				continue
+			}
+			var p struct {
+				PollID    int64 `json:"pollId"`
+				OptionIdx int   `json:"optionIdx"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			if p.PollID <= 0 {
+				continue
+			}
+			_, _ = h.db.Exec(`INSERT OR REPLACE INTO poll_votes (poll_id, username, option_idx) VALUES (?, ?, ?)`, p.PollID, c.username, p.OptionIdx)
+			h.broadcast("poll_update", h.getActivePoll())
+
+		case "close_poll":
+			if !isStaff(c.role) {
+				continue
+			}
+			_, _ = h.db.Exec(`UPDATE polls SET active = 0 WHERE active = 1`)
+			h.broadcast("poll_update", nil)
+
+		case "set_dj_on_air":
+			if !isStaff(c.role) {
+				continue
+			}
+			var p struct {
+				DJ string `json:"dj"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			dj := cleanUsername(p.DJ)
+			h.mu.Lock()
+			h.djOnAir = dj
+			h.mu.Unlock()
+			_, _ = h.db.Exec(`INSERT INTO settings (key, value) VALUES ('dj_on_air', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, dj)
+			h.broadcast("dj_on_air_update", map[string]string{"djOnAir": dj})
+
+		case "add_schedule_item":
+			if !isAdminOrAbove(c.role) {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Fondatorul și Adminii pot edita programul."})
+				continue
+			}
+			var p struct {
+				DayName   string `json:"dayName"`
+				TimeRange string `json:"timeRange"`
+				ShowName  string `json:"showName"`
+				DJName    string `json:"djName"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			if cleanText(p.ShowName) == "" {
+				continue
+			}
+			_, _ = h.db.Exec(`INSERT INTO radio_schedule (day_name, time_range, show_name, dj_name, created_at) VALUES (?, ?, ?, ?, ?)`,
+				cleanUsername(p.DayName), cleanUsername(p.TimeRange), cleanText(p.ShowName), cleanUsername(p.DJName), time.Now().UnixMilli())
+			h.broadcast("schedule_update", h.getRadioSchedule())
+
+		case "delete_schedule_item":
+			if !isAdminOrAbove(c.role) {
+				continue
+			}
+			var p struct {
+				ID int64 `json:"id"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			if p.ID > 0 {
+				_, _ = h.db.Exec(`DELETE FROM radio_schedule WHERE id = ?`, p.ID)
+				h.broadcast("schedule_update", h.getRadioSchedule())
+			}
+
+		case "add_radio_bot":
+			if c.role != "founder" {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Fondatorul poate gestiona Boții Radio."})
+				continue
+			}
+			var p struct {
+				Name        string `json:"name"`
+				Message     string `json:"message"`
+				IntervalMin int    `json:"intervalMin"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			msgTxt := cleanText(p.Message)
+			if msgTxt == "" {
+				continue
+			}
+			name := cleanUsername(p.Name)
+			if name == "" {
+				name = "Bot Radio"
+			}
+			im := p.IntervalMin
+			if im < 1 {
+				im = 30
+			}
+			if im > 1440 {
+				im = 1440
+			}
+			_, _ = h.db.Exec(`INSERT INTO radio_bots (name, message, interval_min, enabled, last_sent_at, created_at) VALUES (?, ?, ?, 1, 0, ?)`,
+				name, msgTxt, im, time.Now().UnixMilli())
+			c.sendEvent("radio_bots_update", h.getRadioBots())
+
+		case "toggle_radio_bot":
+			if c.role != "founder" {
+				continue
+			}
+			var p struct {
+				ID      int64 `json:"id"`
+				Enabled bool  `json:"enabled"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			en := 0
+			if p.Enabled {
+				en = 1
+			}
+			_, _ = h.db.Exec(`UPDATE radio_bots SET enabled = ? WHERE id = ?`, en, p.ID)
+			c.sendEvent("radio_bots_update", h.getRadioBots())
+
+		case "delete_radio_bot":
+			if c.role != "founder" {
+				continue
+			}
+			var p struct {
+				ID int64 `json:"id"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			_, _ = h.db.Exec(`DELETE FROM radio_bots WHERE id = ?`, p.ID)
+			c.sendEvent("radio_bots_update", h.getRadioBots())
+
+		case "toggle_filter":
+			if !isStaff(c.role) {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Staff-ul poate activa/dezactiva filtrele."})
+				continue
+			}
+			var p struct {
+				Kind    string `json:"kind"` // "anti_link", "anti_caps", "lockdown"
+				Enabled bool   `json:"enabled"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			v := "0"
+			if p.Enabled {
+				v = "1"
+			}
+			switch p.Kind {
+			case "anti_link":
+				h.mu.Lock()
+				h.antiLink = p.Enabled
+				h.mu.Unlock()
+				_, _ = h.db.Exec(`INSERT INTO settings (key, value) VALUES ('anti_link', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, v)
+				h.recordStaffAction(c.username, c.role, "toggle_anti_link", v, "Anti-Link")
+				h.broadcast("filters_update", map[string]any{"antiLink": p.Enabled, "antiCaps": h.antiCaps})
+			case "anti_caps":
+				h.mu.Lock()
+				h.antiCaps = p.Enabled
+				h.mu.Unlock()
+				_, _ = h.db.Exec(`INSERT INTO settings (key, value) VALUES ('anti_caps', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, v)
+				h.recordStaffAction(c.username, c.role, "toggle_anti_caps", v, "Anti-CAPS")
+				h.broadcast("filters_update", map[string]any{"antiLink": h.antiLink, "antiCaps": p.Enabled})
+			case "lockdown":
+				h.mu.Lock()
+				h.lockdownRooms[c.roomID] = p.Enabled
+				h.mu.Unlock()
+				h.recordStaffAction(c.username, c.role, "toggle_lockdown", fmt.Sprintf("Room #%d", c.roomID), "Lockdown: "+v)
+				h.broadcastToRoom(c.roomID, "lockdown_update", map[string]any{"roomId": c.roomID, "locked": p.Enabled})
+				notice := "🔓 Modul Lockdown a fost dezactivat de " + c.username + "."
+				if p.Enabled {
+					notice = "🔒 Camera a fost pusă în mod Lockdown (doar Staff-ul poate scrie) de " + c.username + "."
+				}
+				h.broadcastToRoom(c.roomID, "system_notice", map[string]any{"room_id": c.roomID, "text": notice})
+			}
+
+		case "start_trivia":
+			if !isStaff(c.role) {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Staff-ul poate porni jocul Trivia."})
+				continue
+			}
+			var p struct {
+				Question string `json:"question"`
+				Answer   string `json:"answer"`
+				Points   int    `json:"points"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			q := cleanText(p.Question)
+			ans := cleanText(p.Answer)
+			if q == "" || ans == "" {
+				c.sendEvent("chat_error", map[string]string{"message": "Completează întrebarea și răspunsul corect."})
+				continue
+			}
+			pts := p.Points
+			if pts < 5 {
+				pts = 15
+			}
+			if pts > 100 {
+				pts = 100
+			}
+			tr := &ActiveTrivia{Active: true, Question: q, Answer: ans, Points: pts, CreatedBy: c.username, CreatedAt: time.Now().UnixMilli()}
+			h.mu.Lock()
+			h.activeTrivia = tr
+			h.mu.Unlock()
+			h.broadcast("trivia_update", tr)
+			h.broadcastToRoom(c.roomID, "system_notice", map[string]any{
+				"room_id": c.roomID,
+				"text":    fmt.Sprintf("🎯 TRIVIA LIVE (+%d pct): %s (Primul care scrie răspunsul corect în chat câștigă!)", pts, q),
+			})
+
+		case "stop_trivia":
+			if !isStaff(c.role) {
+				continue
+			}
+			h.mu.Lock()
+			h.activeTrivia = nil
+			h.mu.Unlock()
+			h.broadcast("trivia_update", nil)
+
+		case "backup_now":
+			if c.role != "founder" {
+				continue
+			}
+			dir, err := h.runDailyBackup()
+			if err != nil {
+				c.sendEvent("chat_error", map[string]string{"message": "Eroare backup: " + err.Error()})
+			} else {
+				c.sendEvent("system_notice", map[string]any{"room_id": c.roomID, "text": "💾 Backup complet salvat în: " + dir})
+			}
+
+		case "set_my_status":
+			if c.username == "" {
+				continue
+			}
+			var p struct {
+				Status string `json:"status"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			st := cleanText(p.Status)
+			_, _ = h.db.Exec(`INSERT OR REPLACE INTO user_profiles (username, status_text, updated_at) VALUES (?, ?, ?)`, c.username, st, time.Now().UnixMilli())
+			c.sendEvent("my_status_update", map[string]string{"status": st})
+
+		case "get_user_profile":
+			if c.username == "" {
+				continue
+			}
+			var p struct {
+				Username string `json:"username"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			target := cleanUsername(p.Username)
+			if target == "" {
+				continue
+			}
+			curKey, _, _, _ := currentAndPrevWeek()
+			var sec, mCnt, rCnt int64
+			_ = h.db.QueryRow(`SELECT COALESCE(online_seconds,0), COALESCE(messages_count,0), COALESCE(requests_count,0) FROM weekly_stats WHERE week_key = ? AND LOWER(username) = LOWER(?)`, curKey, target).Scan(&sec, &mCnt, &rCnt)
+			role := "user"
+			online := false
+			if tc := h.findClientByUsername(target); tc != nil {
+				role = tc.role
+				online = true
+			}
+			winners := h.getPriorityWinnersMap()
+			c.sendEvent("user_profile_data", map[string]any{
+				"username": target,
+				"role":     role,
+				"online":   online,
+				"status":   h.getUserStatus(target),
+				"timeStr":  formatDurationShort(sec),
+				"messages": mCnt,
+				"requests": rCnt,
+				"topRank":  winners[strings.ToLower(target)],
+				"ignored":  h.isIgnoredBy(c.username, target),
+			})
+
+		case "toggle_ignore":
+			if c.username == "" {
+				continue
+			}
+			var p struct {
+				Target string `json:"target"`
+				Ignore bool   `json:"ignore"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			target := cleanUsername(p.Target)
+			if target == "" || strings.EqualFold(target, c.username) {
+				continue
+			}
+			if p.Ignore {
+				_, _ = h.db.Exec(`INSERT OR IGNORE INTO user_ignores (username, ignored_user) VALUES (?, ?)`, c.username, target)
+			} else {
+				_, _ = h.db.Exec(`DELETE FROM user_ignores WHERE LOWER(username) = LOWER(?) AND LOWER(ignored_user) = LOWER(?)`, c.username, target)
+			}
+			c.sendEvent("ignored_users_update", h.getUserIgnoredList(c.username))
+
+		case "get_pm_history":
+			if c.username == "" {
+				continue
+			}
+			var p struct {
+				WithUser string `json:"withUser"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			wu := cleanUsername(p.WithUser)
+			if wu == "" {
+				continue
+			}
+			c.sendEvent("pm_history", map[string]any{
+				"withUser": wu,
+				"messages": h.getPrivateHistory(c.username, wu),
+			})
+
+		case "send_pm":
+			if c.username == "" {
+				continue
+			}
+			var p struct {
+				To   string `json:"to"`
+				Text string `json:"text"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			to := cleanUsername(p.To)
+			txt := cleanText(p.Text)
+			if to == "" || txt == "" || strings.EqualFold(to, c.username) {
+				continue
+			}
+			if h.isIgnoredBy(to, c.username) {
+				c.sendEvent("chat_error", map[string]string{"message": "Nu poți trimite mesaje private acestui utilizator (te-a pus pe Ignore)."})
+				continue
+			}
+			nowMs := time.Now().UnixMilli()
+			res, _ := h.db.Exec(`INSERT INTO private_messages (sender, recipient, text, created_at) VALUES (?, ?, ?, ?)`, c.username, to, txt, nowMs)
+			id, _ := res.LastInsertId()
+			pm := PrivateMsg{ID: id, Sender: c.username, Recipient: to, Text: txt, CreatedAt: nowMs}
+			c.sendEvent("pm_message", pm)
+			if tc := h.findClientByUsername(to); tc != nil {
+				tc.sendEvent("pm_message", pm)
+			}
 
 		case "get_staff_directory":
 			if c.username == "" {
@@ -4531,9 +5327,13 @@ func (h *Hub) readPump(c *Client) {
 				continue
 			}
 			c.roomID = rm.ID
+			h.mu.RLock()
+			isLocked := h.lockdownRooms[rm.ID]
+			h.mu.RUnlock()
 			c.sendEvent("room_messages", map[string]any{
-				"roomId":   rm.ID,
-				"messages": h.recentRoomMessages(rm.ID, 0, 80),
+				"roomId":     rm.ID,
+				"messages":   h.recentRoomMessages(rm.ID, 0, 80),
+				"roomLocked": isLocked,
 			})
 			h.broadcastUsers()
 
@@ -4922,6 +5722,25 @@ func (h *Hub) readPump(c *Client) {
 				continue
 			}
 
+			h.mu.RLock()
+			isRoomLocked := h.lockdownRooms[c.roomID]
+			antiLinkOn := h.antiLink
+			antiCapsOn := h.antiCaps
+			h.mu.RUnlock()
+
+			if isRoomLocked && !isStaff(c.role) {
+				c.sendEvent("chat_error", map[string]string{"message": "🔒 Camera este în mod Lockdown (doar Staff-ul poate scrie temporar)."})
+				continue
+			}
+			if antiLinkOn && c.role == "user" && containsExternalLink(txt) {
+				c.sendEvent("chat_error", map[string]string{"message": "🔗 Filtrul Anti-Link este activ: linkurile sunt permise doar pentru Staff și Ascultători."})
+				continue
+			}
+			if antiCapsOn && c.role == "user" && isExcessiveCaps(txt) {
+				c.sendEvent("chat_error", map[string]string{"message": "🔠 Filtrul Anti-CAPS este activ: te rugăm să nu scrii abuziv cu MAJUSCULE."})
+				continue
+			}
+
 			nowMs := time.Now().UnixMilli()
 			h.mu.RLock()
 			muteExp := h.mutedUntil[strings.ToLower(c.username)]
@@ -5013,6 +5832,29 @@ func (h *Hub) readPump(c *Client) {
 			}
 
 			h.broadcastToRoom(c.roomID, "message", msgObj)
+
+			// Verificare câștigător Mini-Joc Trivia
+			h.mu.Lock()
+			triv := h.activeTrivia
+			var wonTrivia *ActiveTrivia
+			if triv != nil && triv.Active && strings.EqualFold(strings.TrimSpace(txt), strings.TrimSpace(triv.Answer)) {
+				wonTrivia = triv
+				h.activeTrivia = nil
+			}
+			h.mu.Unlock()
+			if wonTrivia != nil {
+				bonusMsg := int64(wonTrivia.Points / 3)
+				if bonusMsg < 1 {
+					bonusMsg = 5
+				}
+				h.addWeeklyStat(c.username, 0, bonusMsg, 1)
+				h.broadcast("trivia_update", nil)
+				h.broadcastToRoom(c.roomID, "system_notice", map[string]any{
+					"room_id": c.roomID,
+					"text":    fmt.Sprintf("🎯 FELICITĂRI %s! Ai răspuns corect la Trivia („%s”) și ai primit +%d puncte bonus în clasament!", c.username, wonTrivia.Answer, wonTrivia.Points),
+				})
+				h.broadcastLeaderboard()
+			}
 
 			if hasBad == 1 {
 				h.broadcastToStaff("bad_word_alert", map[string]any{
@@ -5593,6 +6435,7 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
         <span id="onCnt" style="font-size:.74rem;color:var(--m)">0 online</span>
         <button id="openLeaderboardBtn" class="btn-w desk-menu-btn" type="button">🏆 Clasamente</button>
         <button id="openDedicationsBtn" class="btn-g desk-menu-btn" type="button">🎵 Dedicații</button>
+        <button id="openScheduleBtn" class="btn-g desk-menu-btn" type="button">📅 Program & DJ</button>
         <button id="openStaffDirBtn" class="btn-g desk-menu-btn" type="button">👥 Echipa Staff</button>
         <button id="openReviewsBtn" class="btn-g desk-menu-btn" type="button">⭐ Recenzii & Propuneri</button>
         <button id="openReportBtn" class="btn-d desk-menu-btn" type="button">🚩 Raportează</button>
@@ -5623,6 +6466,7 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
       </div>
       <button id="mBtnLeaderboard" class="btn-w" type="button">🏆 Clasamente</button>
       <button id="mBtnDedications" class="btn-g" type="button">🎵 Dedicații</button>
+      <button id="mBtnSchedule" class="btn-g" type="button">📅 Program & DJ</button>
       <button id="mBtnStaffDir" class="btn-g" type="button">👥 Echipa Staff</button>
       <button id="mBtnReviews" class="btn-g" type="button">⭐ Recenzii & Propuneri</button>
       <button id="mBtnReport" class="btn-d" type="button">🚩 Raportează utilizator</button>
@@ -5643,6 +6487,10 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
     <div class="stream-bar">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
         <span>🎧 <strong>Acum în emisie:</strong> <span id="nowPlayingText">Neactualizat</span></span>
+        <button id="voteLikeBtn" class="btn-ok btn-xs" type="button" title="Îmi place piesa">👍 <span id="likeCnt">0</span></button>
+        <button id="voteDislikeBtn" class="btn-d btn-xs" type="button" title="Nu-mi place piesa">👎 <span id="dislikeCnt">0</span></button>
+        <button id="openTopSongsBtn" class="btn-w btn-xs" type="button">🔥 Top Piese</button>
+        <span id="djOnAirBadge" class="badge r-founder hidden">🎙️ DJ On Air: <span id="djOnAirName"></span></span>
         <audio id="roomAudioPlayer" controls preload="none" style="height:28px;max-width:240px"></audio>
         <button id="switchStreamBtn" class="btn-g btn-xs" type="button">🔄 Schimbă sursă</button>
         <span id="streamSourceLbl" class="hint" style="margin:0"></span>
@@ -5660,6 +6508,12 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
     </div>
     <div id="alertBox" class="alert hidden"></div>
     <div id="muteBanner" class="pinbar hidden" style="background:rgba(240,140,0,0.22);border-color:rgba(240,140,0,0.55);color:#ffe8cc">🔇 Ești pe MUTE în chat — poți asculta muzica și citi mesajele, dar nu poți scrie. Expiră automat în <strong id="muteCountdown">--</strong>.</div>
+    <div id="lockdownBanner" class="pinbar hidden" style="background:rgba(224,49,49,0.25);border-color:rgba(224,49,49,0.6);color:#ffc9c9">🔒 Camera este în mod <strong>LOCKDOWN</strong> (doar Staff-ul poate scrie temporar).</div>
+    <div id="triviaBanner" class="pinbar hidden" style="background:rgba(151,117,250,0.22);border-color:rgba(151,117,250,0.6);color:#eebefa;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <span id="triviaText"></span>
+      <button id="stopTriviaBtn" class="btn-d btn-xs hidden" type="button">✕ Închide Trivia</button>
+    </div>
+    <div id="pollBanner" class="pinbar hidden" style="background:rgba(32,201,151,0.16);border-color:rgba(32,201,151,0.5);color:#c3fae8"></div>
 
     <div class="body">
       <aside id="roomsCol" class="rooms-col">
@@ -5791,6 +6645,21 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
           <button class="btn-d btn-xs ban-dur-btn admin-only-dur" data-dur="perm" type="button">Permanent</button>
         </div>
 
+        <h4>🛡️ Filtre & Protecție Cameră (Staff)</h4>
+        <div class="row" style="flex-wrap:wrap">
+          <button id="toggleAntiLinkBtn" class="btn-g btn-xs" style="flex:1" type="button">🔗 Anti-Link: OFF</button>
+          <button id="toggleAntiCapsBtn" class="btn-g btn-xs" style="flex:1" type="button">🔠 Anti-CAPS: OFF</button>
+        </div>
+        <div class="row" style="flex-wrap:wrap">
+          <button id="toggleLockdownBtn" class="btn-g btn-xs" style="flex:1" type="button">🔒 Lockdown: OFF</button>
+          <button id="openPollCreatorBtn" class="btn-ok btn-xs" style="flex:1" type="button">📊 Sondaj Live</button>
+          <button id="openTriviaCreatorBtn" class="btn-p btn-xs" style="flex:1" type="button">🎯 Trivia</button>
+        </div>
+        <div id="founderToolsRow" class="row hidden" style="flex-wrap:wrap">
+          <button id="openBotsModalBtn" class="btn-w btn-xs" style="flex:1" type="button">🤖 Boți Radio (Auto)</button>
+          <button id="backupNowBtn" class="btn-ok btn-xs" style="flex:1" type="button">💾 Backup Acum</button>
+        </div>
+
         <h4>🚫 Filtru Cuvinte Interzise</h4>
         <div class="row">
           <input id="badWordInput" type="text" maxlength="40" placeholder="Adaugă cuvânt..." style="font-size:.76rem" />
@@ -5912,6 +6781,298 @@ let staffDirectory = [];
 let staffContacts = [];
 let userReports = [];
 let reviewsList = [];
+let songVotes = {song: '', likes: 0, dislikes: 0};
+let topSongsList = [];
+let activePoll = null;
+let radioSchedule = [];
+let djOnAir = '';
+let radioBots = [];
+let antiLinkOn = false;
+let antiCapsOn = false;
+let roomLocked = false;
+let activeTrivia = null;
+let ignoredUsers = [];
+let myStatusText = '';
+let activePMUser = '';
+let pmMessagesMap = {};
+
+function syncFilterButtons(){
+  const al = document.getElementById('toggleAntiLinkBtn');
+  const ac = document.getElementById('toggleAntiCapsBtn');
+  const ld = document.getElementById('toggleLockdownBtn');
+  const lb = document.getElementById('lockdownBanner');
+  if(al){ al.textContent = '🔗 Anti-Link: ' + (antiLinkOn ? 'ON' : 'OFF'); al.className = (antiLinkOn ? 'btn-ok' : 'btn-g') + ' btn-xs'; }
+  if(ac){ ac.textContent = '🔠 Anti-CAPS: ' + (antiCapsOn ? 'ON' : 'OFF'); ac.className = (antiCapsOn ? 'btn-ok' : 'btn-g') + ' btn-xs'; }
+  if(ld){ ld.textContent = '🔒 Lockdown: ' + (roomLocked ? 'ON' : 'OFF'); ld.className = (roomLocked ? 'btn-d' : 'btn-g') + ' btn-xs'; }
+  if(lb) lb.classList.toggle('hidden', !roomLocked);
+}
+
+function renderSongVotes(){
+  const l = document.getElementById('likeCnt');
+  const d = document.getElementById('dislikeCnt');
+  if(l) l.textContent = songVotes.likes || 0;
+  if(d) d.textContent = songVotes.dislikes || 0;
+}
+
+function renderDJOnAir(){
+  const b = document.getElementById('djOnAirBadge');
+  const n = document.getElementById('djOnAirName');
+  if(!b || !n) return;
+  if(djOnAir){ n.textContent = djOnAir; b.classList.remove('hidden'); }
+  else { b.classList.add('hidden'); }
+}
+
+function renderTriviaBanner(){
+  const b = document.getElementById('triviaBanner');
+  const t = document.getElementById('triviaText');
+  const sb = document.getElementById('stopTriviaBtn');
+  if(!b || !t) return;
+  if(activeTrivia && activeTrivia.active){
+    t.textContent = '🎯 TRIVIA (+' + activeTrivia.points + ' pct): ' + activeTrivia.question + ' — Scrie răspunsul în chat!';
+    b.classList.remove('hidden');
+    if(sb) sb.classList.toggle('hidden', !canMod());
+  } else {
+    b.classList.add('hidden');
+  }
+}
+
+function renderPollBanner(){
+  const b = document.getElementById('pollBanner');
+  if(!b) return;
+  if(!activePoll || !activePoll.active){
+    b.classList.add('hidden');
+    return;
+  }
+  b.classList.remove('hidden');
+  b.innerHTML = '';
+  const head = document.createElement('div');
+  head.style.display = 'flex'; head.style.justifyContent = 'space-between'; head.style.alignItems = 'center'; head.style.gap = '6px';
+  head.innerHTML = '<span>📊 <strong>Sondaj Live:</strong> ' + escapeHtml(activePoll.question) + ' <span class="hint">(' + activePoll.total_votes + ' voturi)</span></span>';
+  if(canMod()){
+    const cb = document.createElement('button'); cb.type='button'; cb.className='btn-d btn-xs'; cb.textContent='✕ Închide';
+    cb.onclick = () => send('close_poll', {});
+    head.appendChild(cb);
+  }
+  b.appendChild(head);
+  const optsRow = document.createElement('div');
+  optsRow.style.display = 'flex'; optsRow.style.gap = '6px'; optsRow.style.flexWrap = 'wrap'; optsRow.style.marginTop = '5px';
+  (activePoll.options || []).forEach(op => {
+    const ob = document.createElement('button');
+    ob.type = 'button';
+    ob.className = 'btn-g btn-xs';
+    ob.textContent = op.text + ' — ' + op.pct + '% (' + op.votes + ')';
+    ob.onclick = () => send('vote_poll', {pollId: activePoll.id, optionIdx: op.index});
+    optsRow.appendChild(ob);
+  });
+  b.appendChild(optsRow);
+}
+
+function openTopSongsModal(){
+  openModal('🔥 Top Piese Apreciate — Săptămâna Curentă', (container) => {
+    if(!topSongsList || topSongsList.length === 0){
+      container.innerHTML = '<div class="hint">Încă nu sunt voturi pe piese în această săptămână. Folosește butoanele 👍 / 👎 din bara de sus!</div>';
+      return;
+    }
+    const tbl = document.createElement('table');
+    tbl.innerHTML = '<thead><tr><th>#</th><th>Piesă</th><th>👍 Îmi place</th><th>👎 Nu-mi place</th></tr></thead><tbody></tbody>';
+    const tb = tbl.querySelector('tbody');
+    topSongsList.forEach((s, idx) => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td><strong>#' + (idx+1) + '</strong></td><td><strong>' + escapeHtml(s.song) + '</strong></td><td style="color:#51cf66">' + s.likes + '</td><td style="color:#ff8787">' + s.dislikes + '</td>';
+      tb.appendChild(tr);
+    });
+    container.appendChild(tbl);
+  });
+}
+
+function openScheduleModal(){
+  openModal('📅 Program Emisiuni & DJ On Air', (container) => {
+    container.id = 'scheduleModalBody';
+    renderScheduleContent(container);
+  });
+}
+
+function renderScheduleContent(container){
+  container.innerHTML = '<div class="card-item">🎙️ <strong>DJ On Air acum:</strong> ' + (djOnAir ? '<strong>' + escapeHtml(djOnAir) + '</strong>' : '<span class="hint">AutoDJ / Neactualizat</span>') + '</div>';
+  if(canMod()){
+    const djRow = document.createElement('div');
+    djRow.className = 'row';
+    djRow.innerHTML = '<input id="djSetInp" type="text" maxlength="24" value="' + escapeHtml(djOnAir || '') + '" placeholder="Nume DJ On Air (lasă gol pt AutoDJ)..." style="flex:1" />'
+      + '<button id="djSetBtn" class="btn-ok btn-xs" type="button">🎙️ Setează DJ Live</button>';
+    djRow.querySelector('#djSetBtn').onclick = () => send('set_dj_on_air', {dj: djRow.querySelector('#djSetInp').value.trim()});
+    container.appendChild(djRow);
+  }
+  if(isAdmin()){
+    const addBox = document.createElement('div');
+    addBox.className = 'card-item';
+    addBox.innerHTML = '<strong>Adaugă Emisiune în Program (Admin / Fondator)</strong>'
+      + '<div class="row" style="margin-top:6px;flex-wrap:wrap">'
+      + '<select id="schDay" style="width:110px"><option>Luni</option><option>Marți</option><option>Miercuri</option><option>Joi</option><option>Vineri</option><option>Sâmbătă</option><option>Duminică</option><option>Zilnic</option></select>'
+      + '<input id="schTime" type="text" placeholder="Ex: 20:00 - 22:00" style="width:130px" />'
+      + '<input id="schShow" type="text" placeholder="Nume emisiune..." style="flex:1;min-width:130px" />'
+      + '<input id="schDJ" type="text" placeholder="DJ..." style="width:120px" />'
+      + '<button id="schAddBtn" class="btn-p btn-xs" type="button">➕ Adaugă</button></div>';
+    addBox.querySelector('#schAddBtn').onclick = () => {
+      const showName = addBox.querySelector('#schShow').value.trim();
+      if(!showName) return;
+      send('add_schedule_item', {
+        dayName: addBox.querySelector('#schDay').value,
+        timeRange: addBox.querySelector('#schTime').value.trim(),
+        showName,
+        djName: addBox.querySelector('#schDJ').value.trim()
+      });
+    };
+    container.appendChild(addBox);
+  }
+  const tbl = document.createElement('table');
+  tbl.innerHTML = '<thead><tr><th>Ziua</th><th>Interval</th><th>Emisiune</th><th>DJ</th>' + (isAdmin() ? '<th>Șterge</th>' : '') + '</tr></thead><tbody></tbody>';
+  const tb = tbl.querySelector('tbody');
+  (radioSchedule || []).forEach(it => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td><strong>' + escapeHtml(it.day_name) + '</strong></td><td>' + escapeHtml(it.time_range) + '</td><td><strong>' + escapeHtml(it.show_name) + '</strong></td><td>' + escapeHtml(it.dj_name) + '</td>';
+    if(isAdmin()){
+      const td = document.createElement('td');
+      const b = document.createElement('button'); b.type='button'; b.className='btn-d btn-xs'; b.textContent='✕';
+      b.onclick = () => send('delete_schedule_item', {id: it.id});
+      td.appendChild(b); tr.appendChild(td);
+    }
+    tb.appendChild(tr);
+  });
+  if((radioSchedule || []).length === 0){
+    tb.innerHTML = '<tr><td colspan="' + (isAdmin()?5:4) + '" class="hint">Programul nu a fost completat încă.</td></tr>';
+  }
+  container.appendChild(tbl);
+}
+
+function openRadioBotsModal(){
+  openModal('🤖 Mesaje Automate — Boți Radio (Doar Fondator)', (container) => {
+    container.id = 'botsModalBody';
+    renderRadioBotsContent(container);
+  });
+}
+
+function renderRadioBotsContent(container){
+  container.innerHTML = '<div class="hint">Poți adăuga oricâți boți/anunțuri diferite, fiecare cu propriul interval în minute și buton individual Activ/Pauză.</div>';
+  const form = document.createElement('div');
+  form.className = 'card-item';
+  form.innerHTML = '<div class="row" style="flex-wrap:wrap">'
+    + '<input id="botNameInp" type="text" maxlength="24" placeholder="Nume Bot (ex: Bot Reguli)" style="width:160px" />'
+    + '<input id="botIntInp" type="number" min="1" max="1440" value="30" placeholder="Min" style="width:85px" />'
+    + '<input id="botMsgInp" type="text" maxlength="300" placeholder="Textul mesajului automat..." style="flex:1;min-width:180px" />'
+    + '<button id="botAddBtn" class="btn-ok btn-xs" type="button">➕ Adaugă Bot</button></div>';
+  form.querySelector('#botAddBtn').onclick = () => {
+    const msg = form.querySelector('#botMsgInp').value.trim();
+    if(!msg) return;
+    send('add_radio_bot', {
+      name: form.querySelector('#botNameInp').value.trim(),
+      intervalMin: Number(form.querySelector('#botIntInp').value) || 30,
+      message: msg
+    });
+  };
+  container.appendChild(form);
+
+  (radioBots || []).forEach(b => {
+    const card = document.createElement('div');
+    card.className = 'card-item';
+    card.style.display = 'flex'; card.style.justifyContent = 'space-between'; card.style.alignItems = 'center'; card.style.gap = '8px'; card.style.flexWrap = 'wrap';
+    card.innerHTML = '<div><strong>🤖 ' + escapeHtml(b.name) + '</strong> <span class="badge r-moderator">la ' + b.interval_min + ' min</span><div class="hint">' + escapeHtml(b.message) + '</div></div>';
+    const act = document.createElement('div'); act.style.display='flex'; act.style.gap='4px';
+    const tBtn = document.createElement('button'); tBtn.type='button'; tBtn.className=(b.enabled?'btn-ok':'btn-g')+' btn-xs';
+    tBtn.textContent = b.enabled ? '✅ Activ' : '⏸️ Pauză';
+    tBtn.onclick = () => send('toggle_radio_bot', {id: b.id, enabled: !b.enabled});
+    const dBtn = document.createElement('button'); dBtn.type='button'; dBtn.className='btn-d btn-xs'; dBtn.textContent='🗑️';
+    dBtn.onclick = () => send('delete_radio_bot', {id: b.id});
+    act.append(tBtn, dBtn);
+    card.appendChild(act);
+    container.appendChild(card);
+  });
+}
+
+function openUserProfileModal(username){
+  send('get_user_profile', {username});
+  openModal('🪪 Mini-Profil — ' + username, (container) => {
+    container.id = 'userProfileModalBody';
+    container.innerHTML = '<div class="hint">Se încarcă profilul...</div>';
+  });
+}
+
+function renderUserProfileContent(p){
+  const c = document.getElementById('userProfileModalBody');
+  if(!c) return;
+  const isMe = me && me.username.toLowerCase() === (p.username || '').toLowerCase();
+  c.innerHTML = '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">'
+    + '<img src="' + avatarUrl(p.username) + '" onerror="this.style.display=\'none\'" style="width:64px;height:64px;border-radius:50%;object-fit:cover;border:2px solid var(--a)" />'
+    + '<div><div style="font-size:1.1rem;font-weight:800">' + escapeHtml(p.username) + ' <span class="badge r-' + p.role + '">' + rLabel(p.role) + '</span> ' + (p.online ? '<span class="ws-pill">🟢 Online</span>' : '<span class="ws-pill off">⚫ Offline</span>') + '</div>'
+    + (p.topRank ? '<div style="margin-top:4px">' + topBadgeHtml(p.topRank, '') + '</div>' : '')
+    + '<div class="hint" style="margin-top:4px">⏱️ Timp săptămâna asta: <strong>' + escapeHtml(p.timeStr) + '</strong> • 💬 Mesaje: <strong>' + p.messages + '</strong> • 🎵 Dedicații: <strong>' + p.requests + '</strong></div>'
+    + '</div></div>'
+    + '<div class="card-item">💬 <strong>Status personal:</strong> ' + (p.status ? escapeHtml(p.status) : '<span class="hint">Nesetat</span>') + '</div>';
+
+  if(isMe){
+    const stRow = document.createElement('div');
+    stRow.className = 'row';
+    stRow.innerHTML = '<input id="myStInp" type="text" maxlength="100" value="' + escapeHtml(p.status || '') + '" placeholder="Scrie statusul tău (ex: Ascult din trafic 🚗)..." style="flex:1" />'
+      + '<button id="myStBtn" class="btn-ok btn-xs" type="button">Salvează Status</button>';
+    stRow.querySelector('#myStBtn').onclick = () => {
+      send('set_my_status', {status: stRow.querySelector('#myStInp').value.trim()});
+      showAlert('Statusul tău a fost actualizat!');
+      setTimeout(() => send('get_user_profile', {username: p.username}), 200);
+    };
+    c.appendChild(stRow);
+  } else {
+    const actRow = document.createElement('div');
+    actRow.className = 'row'; actRow.style.flexWrap = 'wrap';
+    const pmB = document.createElement('button'); pmB.type='button'; pmB.className='btn-p btn-xs'; pmB.textContent='💬 Mesaj Privat (1-la-1)';
+    pmB.onclick = () => openPMModal(p.username);
+    const tagB = document.createElement('button'); tagB.type='button'; tagB.className='btn-ok btn-xs'; tagB.textContent='🏷️ @Tag în chat';
+    tagB.onclick = () => { modalBackdrop.classList.add('hidden'); insertUserTag(p.username); };
+    const igB = document.createElement('button'); igB.type='button'; igB.className=(p.ignored?'btn-ok':'btn-w')+' btn-xs';
+    igB.textContent = p.ignored ? '🔊 Scoate Ignore' : '🚫 Ignore (Blochează PM)';
+    igB.onclick = () => { send('toggle_ignore', {target: p.username, ignore: !p.ignored}); setTimeout(() => send('get_user_profile', {username: p.username}), 200); };
+    const repB = document.createElement('button'); repB.type='button'; repB.className='btn-d btn-xs'; repB.textContent='🚩 Raportează';
+    repB.onclick = () => openReportModal(p.username);
+    actRow.append(pmB, tagB, igB, repB);
+    c.appendChild(actRow);
+  }
+}
+
+function openPMModal(withUser){
+  activePMUser = withUser;
+  send('get_pm_history', {withUser});
+  openModal('💬 Mesaj Privat (1-la-1) cu ' + withUser, (container) => {
+    container.id = 'pmModalBody';
+    container.innerHTML = '<div id="pmMsgList" style="max-height:46vh;overflow-y:auto;display:flex;flex-direction:column;gap:6px"></div>'
+      + '<div class="row" style="margin-top:6px"><input id="pmTextInp" type="text" maxlength="400" placeholder="Scrie un mesaj privat lui ' + escapeHtml(withUser) + '..." style="flex:1" />'
+      + '<button id="pmSendBtn" class="btn-p btn-xs" type="button">Trimite</button></div>';
+    const sendPM = () => {
+      const inp = container.querySelector('#pmTextInp');
+      if(!inp.value.trim()) return;
+      send('send_pm', {to: withUser, text: inp.value.trim()});
+      inp.value = '';
+    };
+    container.querySelector('#pmSendBtn').onclick = sendPM;
+    container.querySelector('#pmTextInp').addEventListener('keydown', (e) => { if(e.key==='Enter'){ e.preventDefault(); sendPM(); } });
+    renderPMList(withUser);
+  });
+}
+
+function renderPMList(withUser){
+  const listEl = document.getElementById('pmMsgList');
+  if(!listEl) return;
+  const arr = pmMessagesMap[(withUser || '').toLowerCase()] || [];
+  listEl.innerHTML = '';
+  if(arr.length === 0){
+    listEl.innerHTML = '<div class="hint">Niciun mesaj privat încă. Începe conversația!</div>';
+    return;
+  }
+  arr.forEach(m => {
+    const d = document.createElement('div');
+    d.className = 'card-item';
+    d.innerHTML = '<strong>' + escapeHtml(m.sender) + '</strong> <span class="m-time">(' + fTime(m.created_at) + ')</span><div>' + formatMessageHtml(m.text) + '</div>';
+    listEl.appendChild(d);
+  });
+  listEl.scrollTop = listEl.scrollHeight;
+}
 
 function renderStaffReqPill(){
   const pill = document.getElementById('staffReqPill');
@@ -7067,6 +8228,46 @@ function syncMobileMenuVisibility(){
 
 document.getElementById('mBtnLeaderboard').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openLeaderboardBtn').click(); };
 document.getElementById('mBtnDedications').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openDedicationsBtn').click(); };
+document.getElementById('openScheduleBtn').onclick = openScheduleModal;
+document.getElementById('mBtnSchedule').onclick = () => { mobMenuPop.classList.add('hidden'); openScheduleModal(); };
+document.getElementById('voteLikeBtn').onclick = () => send('vote_song', {vote: 1});
+document.getElementById('voteDislikeBtn').onclick = () => send('vote_song', {vote: -1});
+document.getElementById('openTopSongsBtn').onclick = openTopSongsModal;
+document.getElementById('stopTriviaBtn').onclick = () => send('stop_trivia', {});
+document.getElementById('toggleAntiLinkBtn').onclick = () => send('toggle_filter', {kind: 'anti_link', enabled: !antiLinkOn});
+document.getElementById('toggleAntiCapsBtn').onclick = () => send('toggle_filter', {kind: 'anti_caps', enabled: !antiCapsOn});
+document.getElementById('toggleLockdownBtn').onclick = () => send('toggle_filter', {kind: 'lockdown', enabled: !roomLocked});
+document.getElementById('openBotsModalBtn').onclick = openRadioBotsModal;
+document.getElementById('backupNowBtn').onclick = () => send('backup_now', {});
+document.getElementById('openPollCreatorBtn').onclick = () => {
+  openModal('📊 Creează Sondaj Live (Staff)', (container) => {
+    container.innerHTML = '<label>Întrebare sondaj<input id="pQInp" type="text" maxlength="160" placeholder="Ex: Ce ascultăm în ora următoare?" /></label>'
+      + '<label>Opțiuni (câte una pe linie, minim 2)<textarea id="pOptsInp" rows="4" placeholder="Manele&#10;Populară&#10;Retro"></textarea></label>'
+      + '<button id="pCreateBtn" class="btn-ok" type="button">🚀 Lansează Sondajul Live</button>';
+    container.querySelector('#pCreateBtn').onclick = () => {
+      const q = container.querySelector('#pQInp').value.trim();
+      const opts = container.querySelector('#pOptsInp').value.split('\n').map(x => x.trim()).filter(Boolean);
+      if(!q || opts.length < 2){ showAlert('Scrie întrebarea și minim 2 opțiuni.'); return; }
+      send('create_poll', {question: q, options: opts});
+      modalBackdrop.classList.add('hidden');
+    };
+  });
+};
+document.getElementById('openTriviaCreatorBtn').onclick = () => {
+  openModal('🎯 Lansează Mini-Joc Trivia / Ghicește Piesa', (container) => {
+    container.innerHTML = '<label>Întrebare / Indiciu<input id="trQInp" type="text" maxlength="180" placeholder="Ex: Cine cântă piesa X?" /></label>'
+      + '<label>Răspuns corect exact<input id="trAInp" type="text" maxlength="80" placeholder="Ex: Artistul" /></label>'
+      + '<label>Puncte bonus în clasament<input id="trPInp" type="number" min="5" max="100" value="15" /></label>'
+      + '<button id="trStartBtn" class="btn-p" type="button">🎯 Pornește Trivia</button>';
+    container.querySelector('#trStartBtn').onclick = () => {
+      const q = container.querySelector('#trQInp').value.trim();
+      const a = container.querySelector('#trAInp').value.trim();
+      if(!q || !a){ showAlert('Completează întrebarea și răspunsul.'); return; }
+      send('start_trivia', {question: q, answer: a, points: Number(container.querySelector('#trPInp').value) || 15});
+      modalBackdrop.classList.add('hidden');
+    };
+  });
+};
 document.getElementById('openStaffDirBtn').onclick = openStaffDirectoryModal;
 document.getElementById('openReviewsBtn').onclick = openReviewsModal;
 document.getElementById('openReportBtn').onclick = () => openReportModal('');
@@ -8154,6 +9355,21 @@ function handleWSMessage(ev){
     if(pkt.data.leaderboard) leaderboardData = pkt.data.leaderboard;
     if(pkt.data.staffDirectory) staffDirectory = pkt.data.staffDirectory;
     if(pkt.data.reviews) reviewsList = pkt.data.reviews;
+    if(pkt.data.songVotes){ songVotes = pkt.data.songVotes; renderSongVotes(); }
+    if(pkt.data.topSongs) topSongsList = pkt.data.topSongs;
+    activePoll = pkt.data.activePoll || null; renderPollBanner();
+    if(pkt.data.schedule) radioSchedule = pkt.data.schedule;
+    djOnAir = pkt.data.djOnAir || ''; renderDJOnAir();
+    antiLinkOn = !!pkt.data.antiLink;
+    antiCapsOn = !!pkt.data.antiCaps;
+    roomLocked = !!pkt.data.roomLocked;
+    syncFilterButtons();
+    activeTrivia = pkt.data.activeTrivia || null; renderTriviaBanner();
+    if(pkt.data.ignoredUsers) ignoredUsers = pkt.data.ignoredUsers;
+    if(pkt.data.myStatus) myStatusText = pkt.data.myStatus;
+    if(pkt.data.radioBots) radioBots = pkt.data.radioBots;
+    const fTools = document.getElementById('founderToolsRow');
+    if(fTools) fTools.classList.toggle('hidden', !isFounder());
     if(pkt.data.staffContacts) staffContacts = pkt.data.staffContacts;
     if(pkt.data.userReports) userReports = pkt.data.userReports;
     customLinks = pkt.data.customLinks || [];
@@ -8244,6 +9460,8 @@ function handleWSMessage(ev){
 
   if(pkt.type === 'room_messages'){
     if(Number(pkt.data.roomId) === Number(currentRoomId)){
+      roomLocked = !!pkt.data.roomLocked;
+      syncFilterButtons();
       msgs.innerHTML = '';
       (pkt.data.messages || []).forEach(m => addEl(renderMsg(m)));
     }
@@ -8277,6 +9495,41 @@ function handleWSMessage(ev){
   if(pkt.type === 'music_update'){
     if(pkt.data.nowPlaying) document.getElementById('nowPlayingText').textContent = pkt.data.nowPlaying;
     if(Array.isArray(pkt.data.songHistory)) songHistory = pkt.data.songHistory;
+    if(pkt.data.songVotes){ songVotes = pkt.data.songVotes; renderSongVotes(); }
+  }
+  if(pkt.type === 'song_votes_update'){
+    if(pkt.data.songVotes){ songVotes = pkt.data.songVotes; renderSongVotes(); }
+    if(pkt.data.topSongs) topSongsList = pkt.data.topSongs;
+  }
+  if(pkt.type === 'poll_update'){ activePoll = pkt.data || null; renderPollBanner(); }
+  if(pkt.type === 'dj_on_air_update'){ djOnAir = (pkt.data && pkt.data.djOnAir) || ''; renderDJOnAir(); const sc = document.getElementById('scheduleModalBody'); if(sc && !modalBackdrop.classList.contains('hidden')) renderScheduleContent(sc); }
+  if(pkt.type === 'schedule_update'){ radioSchedule = pkt.data || []; const sc = document.getElementById('scheduleModalBody'); if(sc && !modalBackdrop.classList.contains('hidden')) renderScheduleContent(sc); }
+  if(pkt.type === 'radio_bots_update'){ radioBots = pkt.data || []; const bc = document.getElementById('botsModalBody'); if(bc && !modalBackdrop.classList.contains('hidden')) renderRadioBotsContent(bc); }
+  if(pkt.type === 'filters_update'){ antiLinkOn = !!pkt.data.antiLink; antiCapsOn = !!pkt.data.antiCaps; syncFilterButtons(); }
+  if(pkt.type === 'lockdown_update'){ if(Number(pkt.data.roomId) === Number(currentRoomId)){ roomLocked = !!pkt.data.locked; syncFilterButtons(); } }
+  if(pkt.type === 'trivia_update'){ activeTrivia = pkt.data || null; renderTriviaBanner(); }
+  if(pkt.type === 'user_profile_data'){ renderUserProfileContent(pkt.data); }
+  if(pkt.type === 'ignored_users_update'){ ignoredUsers = pkt.data || []; }
+  if(pkt.type === 'pm_history'){
+    if(pkt.data && pkt.data.withUser){
+      pmMessagesMap[pkt.data.withUser.toLowerCase()] = pkt.data.messages || [];
+      if(activePMUser.toLowerCase() === pkt.data.withUser.toLowerCase()) renderPMList(pkt.data.withUser);
+    }
+  }
+  if(pkt.type === 'pm_message'){
+    const m = pkt.data;
+    if(m && me){
+      const other = (m.sender.toLowerCase() === me.username.toLowerCase()) ? m.recipient : m.sender;
+      const k = other.toLowerCase();
+      if(!pmMessagesMap[k]) pmMessagesMap[k] = [];
+      pmMessagesMap[k].push(m);
+      if(!modalBackdrop.classList.contains('hidden') && activePMUser.toLowerCase() === k){
+        renderPMList(other);
+      } else if(m.sender.toLowerCase() !== me.username.toLowerCase()){
+        showAlert('💬 Mesaj privat de la ' + m.sender + ': ' + m.text + ' (deschide Mini-Profilul lui 🪪 pentru a răspunde)');
+        playBeep();
+      }
+    }
   }
 
   if(pkt.type === 'auto_track_config'){
@@ -8529,13 +9782,20 @@ function handleWSMessage(ev){
       rightWrap.style.display = 'flex';
       rightWrap.style.alignItems = 'center';
       rightWrap.style.gap = '4px';
+      const uProfBtn = document.createElement('button');
+      uProfBtn.type = 'button';
+      uProfBtn.className = 'btn-g btn-xs';
+      uProfBtn.style.padding = '1px 5px';
+      uProfBtn.textContent = '🪪';
+      uProfBtn.title = 'Mini-Profil & Mesaj Privat';
+      uProfBtn.onclick = (ev) => { ev.stopPropagation(); openUserProfileModal(u.username); };
       const uTagBtn = document.createElement('button');
       uTagBtn.type = 'button';
       uTagBtn.className = 'tag-quick-btn';
       uTagBtn.textContent = '@';
       uTagBtn.title = 'Etichetează pe ' + u.username;
       uTagBtn.onclick = (ev) => { ev.stopPropagation(); insertUserTag(u.username); };
-      rightWrap.append(uTagBtn, bg);
+      rightWrap.append(uProfBtn, uTagBtn, bg);
       li.append(left, rightWrap);
 
       if(canMod()){
