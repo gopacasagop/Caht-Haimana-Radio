@@ -33,11 +33,11 @@ type RoleCredential struct {
 }
 
 type Config struct {
-	Port          string
-	FounderSecret string
-	AdminSecrets  []RoleCredential
-	ModSecrets    []RoleCredential
-	SlowModeSec   int
+	Port           string
+	FounderSecrets []RoleCredential
+	AdminSecrets   []RoleCredential
+	ModSecrets     []RoleCredential
+	SlowModeSec    int
 }
 
 type Client struct {
@@ -171,6 +171,41 @@ type AccessRequest struct {
 	ReqType   string `json:"req_type"` // "vault_10gb" or "transfer_10gb" or "help"
 	Note      string `json:"note"`
 	CreatedAt int64  `json:"created_at"`
+}
+
+type StaffDirectoryMember struct {
+	Name            string `json:"name"`
+	Role            string `json:"role"`
+	Duties          string `json:"duties"`
+	Online          bool   `json:"online"`
+	CanManageAdmins bool   `json:"can_manage_admins,omitempty"`
+}
+
+type StaffContactMsg struct {
+	ID          int64  `json:"id"`
+	Sender      string `json:"sender"`
+	TargetStaff string `json:"target_staff"`
+	Message     string `json:"message"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+type UserReport struct {
+	ID           int64  `json:"id"`
+	Reporter     string `json:"reporter"`
+	ReportedUser string `json:"reported_user"`
+	Reason       string `json:"reason"`
+	Details      string `json:"details"`
+	CreatedAt    int64  `json:"created_at"`
+}
+
+type ReviewItem struct {
+	ID           int64  `json:"id"`
+	Username     string `json:"username"`
+	Kind         string `json:"kind"` // "recenzie" or "propunere"
+	Rating       int    `json:"rating"`
+	Text         string `json:"text"`
+	FounderReply string `json:"founder_reply,omitempty"`
+	CreatedAt    int64  `json:"created_at"`
 }
 
 type UserInfo struct {
@@ -384,21 +419,22 @@ func parseRoleCreds(raw string, defaultPrefix string) []RoleCredential {
 
 func loadConfig(baseDir string) Config {
 	cfg := Config{
-		Port:          "3080",
-		FounderSecret: "HaimanaFondator2026",
-		AdminSecrets:  []RoleCredential{{Label: "Admin Principal", Secret: "HaimanaAdmin2026"}},
-		ModSecrets:    []RoleCredential{{Label: "Moderator #1", Secret: "HaimanaMod2026"}},
-		SlowModeSec:   2,
+		Port:           "3080",
+		FounderSecrets: []RoleCredential{{Label: "Fondator Principal", Secret: "HaimanaFondator2026"}},
+		AdminSecrets:   []RoleCredential{{Label: "Admin Principal", Secret: "HaimanaAdmin2026"}},
+		ModSecrets:     []RoleCredential{{Label: "Moderator #1", Secret: "HaimanaMod2026"}},
+		SlowModeSec:    2,
 	}
 
 	cfgFile := filepath.Join(baseDir, "config.txt")
 	raw, err := os.ReadFile(cfgFile)
 	if err != nil {
-		defaultContent := "PORT=3080\nFOUNDER_SECRET=HaimanaFondator2026\nADMIN_SECRETS=HaimanaAdmin2026\nMOD_SECRETS=HaimanaMod2026\nSLOW_MODE_SEC=2\n"
+		defaultContent := "PORT=3080\nFOUNDER_SECRETS=HaimanaFondator2026\nADMIN_SECRETS=HaimanaAdmin2026\nMOD_SECRETS=HaimanaMod2026\nSLOW_MODE_SEC=2\n"
 		_ = os.WriteFile(cfgFile, []byte(defaultContent), 0600)
 		return cfg
 	}
 
+	var parsedFounders []RoleCredential
 	var parsedAdmins []RoleCredential
 	var parsedMods []RoleCredential
 
@@ -418,10 +454,8 @@ func loadConfig(baseDir string) Config {
 			if v != "" {
 				cfg.Port = v
 			}
-		case "FOUNDER_SECRET":
-			if v != "" {
-				cfg.FounderSecret = v
-			}
+		case "FOUNDER_SECRETS", "FOUNDER_SECRET":
+			parsedFounders = append(parsedFounders, parseRoleCreds(v, "Fondator")...)
 		case "ADMIN_SECRETS", "ADMIN_SECRET":
 			parsedAdmins = append(parsedAdmins, parseRoleCreds(v, "Admin")...)
 		case "MOD_SECRETS", "MOD_SECRET":
@@ -433,6 +467,9 @@ func loadConfig(baseDir string) Config {
 		}
 	}
 
+	if len(parsedFounders) > 0 {
+		cfg.FounderSecrets = parsedFounders
+	}
 	if len(parsedAdmins) > 0 {
 		cfg.AdminSecrets = parsedAdmins
 	}
@@ -599,6 +636,30 @@ func initDB(db *sql.DB, defaultSlow int) error {
 			granted_by TEXT DEFAULT '',
 			created_at INTEGER NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS staff_contacts (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			sender TEXT NOT NULL,
+			target_staff TEXT NOT NULL,
+			message TEXT NOT NULL,
+			created_at INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS user_reports (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			reporter TEXT NOT NULL,
+			reported_user TEXT NOT NULL,
+			reason TEXT NOT NULL,
+			details TEXT DEFAULT '',
+			created_at INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS reviews (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			username TEXT NOT NULL,
+			kind TEXT NOT NULL DEFAULT 'recenzie',
+			rating INTEGER NOT NULL DEFAULT 5,
+			text TEXT NOT NULL,
+			founder_reply TEXT DEFAULT '',
+			created_at INTEGER NOT NULL
+		);
 	`)
 	if err != nil {
 		return err
@@ -728,12 +789,17 @@ func (h *Hub) syncConfigFile() {
 	}
 	h.mu.RUnlock()
 
-	founderSec := h.cfg.FounderSecret
-	if founderSec == "" {
-		founderSec = "HaimanaFondator2026"
+	h.mu.RLock()
+	var fList []string
+	for _, f := range h.cfg.FounderSecrets {
+		fList = append(fList, f.Secret)
 	}
-	content := fmt.Sprintf("PORT=%s\nFOUNDER_SECRET=%s\nADMIN_SECRETS=%s\nMOD_SECRETS=%s\nSLOW_MODE_SEC=%d\n",
-		port, founderSec, strings.Join(admList, ","), strings.Join(modList, ","), slow)
+	h.mu.RUnlock()
+	if len(fList) == 0 {
+		fList = []string{"HaimanaFondator2026"}
+	}
+	content := fmt.Sprintf("PORT=%s\nFOUNDER_SECRETS=%s\nADMIN_SECRETS=%s\nMOD_SECRETS=%s\nSLOW_MODE_SEC=%d\n",
+		port, strings.Join(fList, ","), strings.Join(admList, ","), strings.Join(modList, ","), slow)
 	_ = os.WriteFile(filepath.Join(h.baseDir, "config.txt"), []byte(content), 0600)
 }
 
@@ -2177,12 +2243,12 @@ func (h *Hub) resolveRole(secret string) string {
 		return "user"
 	}
 	h.mu.RLock()
-	founderSec := h.cfg.FounderSecret
+	founders := h.cfg.FounderSecrets
 	admins := h.cfg.AdminSecrets
 	mods := h.cfg.ModSecrets
 	h.mu.RUnlock()
 
-	if founderSec != "" && subtle.ConstantTimeCompare([]byte(s), []byte(founderSec)) == 1 {
+	if matchesAnyRole(s, founders) {
 		return "founder"
 	}
 	if matchesAnyRole(s, admins) {
@@ -2247,6 +2313,191 @@ func (h *Hub) getAdminManagersList() []string {
 	}
 	if list == nil {
 		return []string{}
+	}
+	return list
+}
+
+func roleDutiesText(role string, canMgr bool) string {
+	switch role {
+	case "founder":
+		return "Acces complet fără limite: administrare server, spațiu pe disc, chei Admini/Moderatori, delegare drepturi, moderare globală."
+	case "admin":
+		if canMgr {
+			return "Administrare camere, logări/blocări, fișiere 10GB, moderare completă + Delegat Admini (poate adăuga/șterge Admini)."
+		}
+		return "Administrare camere, logări/blocări, fișiere 10GB, moderare completă și gestionare Moderatori."
+	default:
+		if canMgr {
+			return "Moderare chat (mute/kick/ban 1–3 zile), aprobări 10GB, piese live + Delegat Admini."
+		}
+		return "Moderare chat (mute/kick/ban 1–3 zile), aprobări fișiere 10GB, filtru limbaj și actualizare piese live."
+	}
+}
+
+func (h *Hub) getStaffDirectory() []StaffDirectoryMember {
+	mgrMap := h.getAdminManagersMap()
+	onlineByRole := make(map[string]bool)
+	onlineNames := make(map[string]string) // lower -> role
+
+	h.mu.RLock()
+	for c := range h.clients {
+		if c.username != "" && isStaff(c.role) {
+			onlineNames[strings.ToLower(c.username)] = c.role
+			onlineByRole[c.role] = true
+		}
+	}
+	founders := append([]RoleCredential(nil), h.cfg.FounderSecrets...)
+	admins := append([]RoleCredential(nil), h.cfg.AdminSecrets...)
+	mods := append([]RoleCredential(nil), h.cfg.ModSecrets...)
+	h.mu.RUnlock()
+
+	seen := make(map[string]bool)
+	var list []StaffDirectoryMember
+
+	// 1. Online staff members first (exact usernames)
+	h.mu.RLock()
+	for c := range h.clients {
+		if c.username != "" && isStaff(c.role) {
+			k := strings.ToLower(c.username)
+			if !seen[k] {
+				seen[k] = true
+				cm := c.role != "founder" && mgrMap[k]
+				list = append(list, StaffDirectoryMember{
+					Name:            c.username,
+					Role:            c.role,
+					Duties:          roleDutiesText(c.role, cm),
+					Online:          true,
+					CanManageAdmins: cm,
+				})
+			}
+		}
+	}
+	h.mu.RUnlock()
+
+	// 2. Known staff from login_logs (offline)
+	rows, err := h.db.Query(`SELECT username, role FROM login_logs WHERE role IN ('founder','admin','moderator') GROUP BY LOWER(username) ORDER BY MAX(created_at) DESC LIMIT 40`)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var u, r string
+			if err := rows.Scan(&u, &r); err == nil && u != "" {
+				k := strings.ToLower(u)
+				if !seen[k] {
+					seen[k] = true
+					cm := r != "founder" && mgrMap[k]
+					list = append(list, StaffDirectoryMember{
+						Name:            u,
+						Role:            r,
+						Duties:          roleDutiesText(r, cm),
+						Online:          false,
+						CanManageAdmins: cm,
+					})
+				}
+			}
+		}
+	}
+
+	// 3. Configured labels not yet logged in
+	addConfigured := func(creds []RoleCredential, role string) {
+		for _, cr := range creds {
+			lbl := strings.TrimSpace(cr.Label)
+			if lbl == "" {
+				continue
+			}
+			k := strings.ToLower(lbl)
+			if !seen[k] && !onlineByRole[role] {
+				seen[k] = true
+				list = append(list, StaffDirectoryMember{
+					Name:   lbl,
+					Role:   role,
+					Duties: roleDutiesText(role, false),
+					Online: false,
+				})
+			}
+		}
+	}
+	addConfigured(founders, "founder")
+	addConfigured(admins, "admin")
+	addConfigured(mods, "moderator")
+
+	roleOrd := func(r string) int {
+		switch r {
+		case "founder":
+			return 1
+		case "admin":
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		if roleOrd(list[i].Role) != roleOrd(list[j].Role) {
+			return roleOrd(list[i].Role) < roleOrd(list[j].Role)
+		}
+		if list[i].Online != list[j].Online {
+			return list[i].Online
+		}
+		return strings.ToLower(list[i].Name) < strings.ToLower(list[j].Name)
+	})
+	if list == nil {
+		return []StaffDirectoryMember{}
+	}
+	return list
+}
+
+func (h *Hub) getStaffContacts() []StaffContactMsg {
+	rows, err := h.db.Query(`SELECT id, sender, target_staff, message, created_at FROM staff_contacts ORDER BY id DESC LIMIT 100`)
+	if err != nil {
+		return []StaffContactMsg{}
+	}
+	defer rows.Close()
+	var list []StaffContactMsg
+	for rows.Next() {
+		var m StaffContactMsg
+		if err := rows.Scan(&m.ID, &m.Sender, &m.TargetStaff, &m.Message, &m.CreatedAt); err == nil {
+			list = append(list, m)
+		}
+	}
+	if list == nil {
+		return []StaffContactMsg{}
+	}
+	return list
+}
+
+func (h *Hub) getUserReports() []UserReport {
+	rows, err := h.db.Query(`SELECT id, reporter, reported_user, reason, COALESCE(details,''), created_at FROM user_reports ORDER BY id DESC LIMIT 100`)
+	if err != nil {
+		return []UserReport{}
+	}
+	defer rows.Close()
+	var list []UserReport
+	for rows.Next() {
+		var r UserReport
+		if err := rows.Scan(&r.ID, &r.Reporter, &r.ReportedUser, &r.Reason, &r.Details, &r.CreatedAt); err == nil {
+			list = append(list, r)
+		}
+	}
+	if list == nil {
+		return []UserReport{}
+	}
+	return list
+}
+
+func (h *Hub) getReviews() []ReviewItem {
+	rows, err := h.db.Query(`SELECT id, username, kind, rating, text, COALESCE(founder_reply,''), created_at FROM reviews ORDER BY id DESC LIMIT 100`)
+	if err != nil {
+		return []ReviewItem{}
+	}
+	defer rows.Close()
+	var list []ReviewItem
+	for rows.Next() {
+		var rv ReviewItem
+		if err := rows.Scan(&rv.ID, &rv.Username, &rv.Kind, &rv.Rating, &rv.Text, &rv.FounderReply, &rv.CreatedAt); err == nil {
+			list = append(list, rv)
+		}
+	}
+	if list == nil {
+		return []ReviewItem{}
 	}
 	return list
 }
@@ -3119,6 +3370,8 @@ func (h *Hub) readPump(c *Client) {
 				"diskUsage":       h.getDiskUsage(),
 				"myVaultPerms":    map[string]bool{"canUpload": canUp, "canDownload": canDown, "canTransferUpload": canTrUp, "canTransferDownload": canTrDown},
 				"leaderboard":     h.buildLeaderboard(isStaff(c.role)),
+				"staffDirectory":  h.getStaffDirectory(),
+				"reviews":         h.getReviews(),
 			}
 			h.mu.RLock()
 			myMuteExp := h.mutedUntil[strings.ToLower(c.username)]
@@ -3132,6 +3385,8 @@ func (h *Hub) readPump(c *Client) {
 				payload["mutes"] = h.getActiveMutes()
 				payload["userPermissions"] = h.getAllUserPermissions()
 				payload["accessRequests"] = h.getAccessRequests()
+				payload["staffContacts"] = h.getStaffContacts()
+				payload["userReports"] = h.getUserReports()
 			}
 			if isAdminOrAbove(c.role) || h.canUserManageAdmins(c.username, c.role) {
 				payload["staffKeys"] = h.getStaffListSanitized()
@@ -3149,6 +3404,155 @@ func (h *Hub) readPump(c *Client) {
 				"room_id": c.roomID,
 				"text":    c.username + " a intrat în chatul Haimana Radio.",
 			})
+
+		case "get_staff_directory":
+			if c.username == "" {
+				continue
+			}
+			c.sendEvent("staff_directory_update", h.getStaffDirectory())
+
+		case "contact_staff":
+			if c.username == "" {
+				continue
+			}
+			var p struct {
+				TargetStaff string `json:"targetStaff"`
+				Message     string `json:"message"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			msgTxt := cleanText(p.Message)
+			if msgTxt == "" {
+				c.sendEvent("chat_error", map[string]string{"message": "Scrie un mesaj pentru echipa Staff."})
+				continue
+			}
+			target := cleanUsername(p.TargetStaff)
+			if target == "" {
+				target = "Echipa Staff"
+			}
+			_, _ = h.db.Exec(`INSERT INTO staff_contacts (sender, target_staff, message, created_at) VALUES (?, ?, ?, ?)`,
+				c.username, target, msgTxt, time.Now().UnixMilli())
+			h.broadcastToStaff("staff_contacts_update", h.getStaffContacts())
+			c.sendEvent("system_notice", map[string]any{
+				"room_id": c.roomID,
+				"text":    "📩 Mesajul tău către " + target + " a fost trimis și notificat tuturor membrilor Staff.",
+			})
+
+		case "resolve_staff_contact":
+			if !isStaff(c.role) {
+				continue
+			}
+			var p struct {
+				ID int64 `json:"id"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			if p.ID > 0 {
+				_, _ = h.db.Exec(`DELETE FROM staff_contacts WHERE id = ?`, p.ID)
+				h.recordStaffAction(c.username, c.role, "resolve_contact", fmt.Sprintf("Contact #%d", p.ID), "Mesaj contact rezolvat")
+				h.broadcastToStaff("staff_contacts_update", h.getStaffContacts())
+			}
+
+		case "submit_report":
+			if c.username == "" {
+				continue
+			}
+			var p struct {
+				ReportedUser string `json:"reportedUser"`
+				Reason       string `json:"reason"`
+				Details      string `json:"details"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			repU := cleanUsername(p.ReportedUser)
+			if repU == "" {
+				c.sendEvent("chat_error", map[string]string{"message": "Specifică numele utilizatorului raportat."})
+				continue
+			}
+			reason := cleanUsername(p.Reason)
+			if reason == "" {
+				reason = "Altul"
+			}
+			det := cleanText(p.Details)
+			_, _ = h.db.Exec(`INSERT INTO user_reports (reporter, reported_user, reason, details, created_at) VALUES (?, ?, ?, ?, ?)`,
+				c.username, repU, reason, det, time.Now().UnixMilli())
+			h.broadcastToStaff("reports_update", h.getUserReports())
+			c.sendEvent("system_notice", map[string]any{
+				"room_id": c.roomID,
+				"text":    "🚩 Raportul tău privind pe " + repU + " a fost trimis către toți membrii Staff.",
+			})
+
+		case "resolve_report":
+			if !isStaff(c.role) {
+				continue
+			}
+			var p struct {
+				ID int64 `json:"id"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			if p.ID > 0 {
+				_, _ = h.db.Exec(`DELETE FROM user_reports WHERE id = ?`, p.ID)
+				h.recordStaffAction(c.username, c.role, "resolve_report", fmt.Sprintf("Raport #%d", p.ID), "Raport rezolvat")
+				h.broadcastToStaff("reports_update", h.getUserReports())
+			}
+
+		case "add_review":
+			if c.username == "" {
+				continue
+			}
+			var p struct {
+				Kind   string `json:"kind"`
+				Rating int    `json:"rating"`
+				Text   string `json:"text"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			txt := cleanText(p.Text)
+			if txt == "" {
+				c.sendEvent("chat_error", map[string]string{"message": "Scrie recenzia sau propunerea ta."})
+				continue
+			}
+			kind := "recenzie"
+			if p.Kind == "propunere" {
+				kind = "propunere"
+			}
+			rating := p.Rating
+			if rating < 1 {
+				rating = 1
+			}
+			if rating > 5 {
+				rating = 5
+			}
+			_, _ = h.db.Exec(`INSERT INTO reviews (username, kind, rating, text, founder_reply, created_at) VALUES (?, ?, ?, ?, '', ?)`,
+				c.username, kind, rating, txt, time.Now().UnixMilli())
+			h.broadcast("reviews_update", h.getReviews())
+
+		case "founder_reply_review":
+			if c.role != "founder" {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Fondatorul poate interveni / răspunde la recenzii."})
+				continue
+			}
+			var p struct {
+				ID    int64  `json:"id"`
+				Reply string `json:"reply"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			if p.ID > 0 {
+				_, _ = h.db.Exec(`UPDATE reviews SET founder_reply = ? WHERE id = ?`, cleanText(p.Reply), p.ID)
+				h.recordStaffAction(c.username, c.role, "founder_reply_review", fmt.Sprintf("Recenzie #%d", p.ID), "Răspuns Fondator")
+				h.broadcast("reviews_update", h.getReviews())
+			}
+
+		case "delete_review":
+			if c.role != "founder" {
+				c.sendEvent("chat_error", map[string]string{"message": "Doar Fondatorul poate șterge recenzii sau propuneri."})
+				continue
+			}
+			var p struct {
+				ID int64 `json:"id"`
+			}
+			_ = json.Unmarshal(ev.Data, &p)
+			if p.ID > 0 {
+				_, _ = h.db.Exec(`DELETE FROM reviews WHERE id = ?`, p.ID)
+				h.recordStaffAction(c.username, c.role, "delete_review", fmt.Sprintf("Recenzie #%d", p.ID), "Șters de Fondator")
+				h.broadcast("reviews_update", h.getReviews())
+			}
 
 		case "get_leaderboard":
 			if c.username == "" {
@@ -4603,6 +5007,8 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
   0%,100%{box-shadow:0 0 6px rgba(57,255,20,0.45);border-color:#39ff14}
   50%{box-shadow:0 0 22px rgba(57,255,20,1), inset 0 0 12px rgba(57,255,20,0.28);border-color:#b2ff59}
 }
+.tag-quick-btn{background:rgba(57,255,20,0.16);color:#8ce99a;border:1px solid rgba(57,255,20,0.45);padding:1px 6px;border-radius:6px;font-size:.68rem;font-weight:800;margin-left:3px;cursor:pointer}
+.tag-quick-btn:hover{background:#39ff14;color:#052e00}
 .long-press-target{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;cursor:pointer}
 .long-press-target.pressing{outline:2px solid #39ff14;border-radius:6px;background:rgba(57,255,20,0.12)!important}
 
@@ -4649,6 +5055,9 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
         <span id="onCnt" style="font-size:.74rem;color:var(--m)">0 online</span>
         <button id="openLeaderboardBtn" class="btn-w desk-menu-btn" type="button">🏆 Clasamente</button>
         <button id="openDedicationsBtn" class="btn-g desk-menu-btn" type="button">🎵 Dedicații</button>
+        <button id="openStaffDirBtn" class="btn-g desk-menu-btn" type="button">👥 Echipa Staff</button>
+        <button id="openReviewsBtn" class="btn-g desk-menu-btn" type="button">⭐ Recenzii & Propuneri</button>
+        <button id="openReportBtn" class="btn-d desk-menu-btn" type="button">🚩 Raportează</button>
         <button id="openPrefsBtn" class="btn-g hidden desk-menu-btn" type="button">⭐ Preferințe</button>
         <button id="openSongsBtn" class="btn-g desk-menu-btn" type="button">📜 Istoric 100 Piese</button>
         <button id="openTransferBtn" class="btn-g desk-menu-btn" type="button">📦 Transfer 10GB & Istoric</button>
@@ -4674,6 +5083,9 @@ body.mobile-mode .form button{min-height:42px;padding:0 14px;font-size:.88rem}
       </div>
       <button id="mBtnLeaderboard" class="btn-w" type="button">🏆 Clasamente</button>
       <button id="mBtnDedications" class="btn-g" type="button">🎵 Dedicații</button>
+      <button id="mBtnStaffDir" class="btn-g" type="button">👥 Echipa Staff</button>
+      <button id="mBtnReviews" class="btn-g" type="button">⭐ Recenzii & Propuneri</button>
+      <button id="mBtnReport" class="btn-d" type="button">🚩 Raportează utilizator</button>
       <button id="mBtnSongs" class="btn-g" type="button">📜 Istoric 100 Piese</button>
       <button id="mBtnTransfer" class="btn-g" type="button">📦 Transfer 10GB & Istoric</button>
       <button id="mBtnVault" class="btn-g" type="button">🗄️ Dosare/Fișiere 10GB</button>
@@ -4954,21 +5366,241 @@ let userPermissions = [];
 let myVaultPerms = {canUpload: false, canDownload: false, canTransferUpload: true, canTransferDownload: true};
 let accessRequests = [];
 
+let staffDirectory = [];
+let staffContacts = [];
+let userReports = [];
+let reviewsList = [];
+
 function renderStaffReqPill(){
   const pill = document.getElementById('staffReqPill');
   if(!pill) return;
-  if(!canMod() || !accessRequests || accessRequests.length === 0){
+  const total = (accessRequests ? accessRequests.length : 0) + (staffContacts ? staffContacts.length : 0) + (userReports ? userReports.length : 0);
+  if(!canMod() || total === 0){
     pill.classList.add('hidden');
     return;
   }
-  const latest = accessRequests[0];
-  const cnt = accessRequests.length;
-  pill.textContent = '🔔 ' + (cnt > 1 ? '(' + cnt + ') ' : '') + 'Solicitare: ' + latest.username;
+  pill.textContent = '🔔 Notificări Staff (' + total + ')';
   pill.classList.remove('hidden');
-  pill.onclick = () => {
-    tInput.value = latest.username;
-    document.getElementById('openVaultBtn').click();
+  pill.onclick = openStaffInboxModal;
+}
+
+function openStaffInboxModal(){
+  openModal('🔔 Centru Notificări Staff (Solicitări, Contact, Rapoarte)', (container) => {
+    // 1. Access Requests
+    const h1 = document.createElement('h4');
+    h1.textContent = '🙋 Solicitări Acces 10GB (' + (accessRequests ? accessRequests.length : 0) + ')';
+    container.appendChild(h1);
+    if(!accessRequests || accessRequests.length === 0){
+      container.innerHTML += '<div class="hint">Nicio solicitare în așteptare.</div>';
+    } else {
+      accessRequests.forEach(rq => {
+        const div = document.createElement('div');
+        div.className = 'card-item';
+        div.style.display = 'flex'; div.style.justifyContent = 'space-between'; div.style.alignItems = 'center'; div.style.flexWrap = 'wrap'; div.style.gap = '6px';
+        div.innerHTML = '<span><strong>' + escapeHtml(rq.username) + '</strong> — ' + escapeHtml(rq.req_type) + (rq.note ? ' (' + escapeHtml(rq.note) + ')' : '') + '</span>';
+        const bWrap = document.createElement('div');
+        const bOk = document.createElement('button'); bOk.type='button'; bOk.className='btn-ok btn-xs'; bOk.textContent='✅ Aprobă';
+        bOk.onclick = () => { send('resolve_access_request', {id: rq.id, approve: true}); setTimeout(openStaffInboxModal, 250); };
+        const bNo = document.createElement('button'); bNo.type='button'; bNo.className='btn-d btn-xs'; bNo.style.marginLeft='4px'; bNo.textContent='❌ Respinge';
+        bNo.onclick = () => { send('resolve_access_request', {id: rq.id, approve: false}); setTimeout(openStaffInboxModal, 250); };
+        bWrap.append(bOk, bNo);
+        div.appendChild(bWrap);
+        container.appendChild(div);
+      });
+    }
+
+    // 2. Direct Staff Contacts
+    const h2 = document.createElement('h4');
+    h2.textContent = '📩 Mesaje Directe către Staff (' + (staffContacts ? staffContacts.length : 0) + ')';
+    container.appendChild(h2);
+    if(!staffContacts || staffContacts.length === 0){
+      const p = document.createElement('div'); p.className='hint'; p.textContent='Niciun mesaj de contact.'; container.appendChild(p);
+    } else {
+      staffContacts.forEach(ct => {
+        const div = document.createElement('div');
+        div.className = 'card-item';
+        div.style.display = 'flex'; div.style.justifyContent = 'space-between'; div.style.alignItems = 'center'; div.style.flexWrap = 'wrap'; div.style.gap = '6px';
+        div.innerHTML = '<div><strong>' + escapeHtml(ct.sender) + '</strong> → <em>' + escapeHtml(ct.target_staff) + '</em> <span class="m-time">(' + fDateTime(ct.created_at) + ')</span><div>' + escapeHtml(ct.message) + '</div></div>';
+        const bDone = document.createElement('button'); bDone.type='button'; bDone.className='btn-ok btn-xs'; bDone.textContent='✅ Rezolvat';
+        bDone.onclick = () => { send('resolve_staff_contact', {id: ct.id}); setTimeout(openStaffInboxModal, 250); };
+        div.appendChild(bDone);
+        container.appendChild(div);
+      });
+    }
+
+    // 3. User Reports
+    const h3 = document.createElement('h4');
+    h3.textContent = '🚩 Rapoarte Utilizatori (' + (userReports ? userReports.length : 0) + ')';
+    container.appendChild(h3);
+    if(!userReports || userReports.length === 0){
+      const p = document.createElement('div'); p.className='hint'; p.textContent='Niciun raport în așteptare.'; container.appendChild(p);
+    } else {
+      userReports.forEach(rp => {
+        const div = document.createElement('div');
+        div.className = 'card-item';
+        div.style.borderColor = 'rgba(224,49,49,0.55)';
+        div.style.display = 'flex'; div.style.justifyContent = 'space-between'; div.style.alignItems = 'center'; div.style.flexWrap = 'wrap'; div.style.gap = '6px';
+        div.innerHTML = '<div>🚩 <strong>' + escapeHtml(rp.reporter) + '</strong> a raportat pe <strong style="color:#ff8787">' + escapeHtml(rp.reported_user) + '</strong> [' + escapeHtml(rp.reason) + '] <span class="m-time">(' + fDateTime(rp.created_at) + ')</span>' + (rp.details ? '<div class="hint">' + escapeHtml(rp.details) + '</div>' : '') + '</div>';
+        const bDone = document.createElement('button'); bDone.type='button'; bDone.className='btn-ok btn-xs'; bDone.textContent='✅ Rezolvat';
+        bDone.onclick = () => { send('resolve_report', {id: rp.id}); setTimeout(openStaffInboxModal, 250); };
+        div.appendChild(bDone);
+        container.appendChild(div);
+      });
+    }
+  });
+}
+
+function openStaffDirectoryModal(){
+  send('get_staff_directory', {});
+  openModal('👥 Echipa Staff Haimana Radio — Roluri, Status & Contact Direct', (container) => {
+    container.id = 'staffDirModalBody';
+    renderStaffDirContent(container);
+  });
+}
+
+function renderStaffDirContent(container){
+  container.innerHTML = '<div class="hint">Vezi toți membrii Staff, ce poate face fiecare rol și dacă sunt Online sau Offline. Mesajele de contact notifică instant toată echipa Staff.</div>';
+  (staffDirectory || []).forEach(st => {
+    const card = document.createElement('div');
+    card.className = 'card-item';
+    card.style.display = 'flex'; card.style.flexDirection = 'column'; card.style.gap = '6px';
+
+    const top = document.createElement('div');
+    top.style.display = 'flex'; top.style.justifyContent = 'space-between'; top.style.alignItems = 'center'; top.style.flexWrap = 'wrap'; top.style.gap = '6px';
+
+    const left = document.createElement('div');
+    left.style.display = 'flex'; left.style.alignItems = 'center'; left.style.gap = '6px'; left.style.flexWrap = 'wrap';
+    left.appendChild(makeAvatarImg(st.name));
+    left.innerHTML += '<strong>' + escapeHtml(st.name) + '</strong> <span class="badge r-' + st.role + '">' + rLabel(st.role) + '</span>'
+      + (st.can_manage_admins ? '<span class="delegated-pill">🔑 Delegat Admini</span>' : '')
+      + (st.online ? '<span class="ws-pill">🟢 Online</span>' : '<span class="ws-pill off">⚫ Offline</span>');
+
+    const contactBtn = document.createElement('button');
+    contactBtn.type = 'button';
+    contactBtn.className = 'btn-p btn-xs';
+    contactBtn.textContent = '📩 Contactează';
+    top.append(left, contactBtn);
+
+    const duties = document.createElement('div');
+    duties.className = 'hint';
+    duties.textContent = 'Atribuții: ' + st.duties;
+
+    const cForm = document.createElement('div');
+    cForm.className = 'row hidden';
+    cForm.style.marginTop = '4px';
+    cForm.innerHTML = '<input type="text" maxlength="250" placeholder="Scrie mesajul tău către ' + escapeHtml(st.name) + '..." style="flex:1" />'
+      + '<button class="btn-ok btn-xs" type="button">Trimite</button>';
+    contactBtn.onclick = () => { cForm.classList.toggle('hidden'); const inp = cForm.querySelector('input'); if(inp) inp.focus(); };
+    cForm.querySelector('button').onclick = () => {
+      const inp = cForm.querySelector('input');
+      if(!inp.value.trim()) return;
+      send('contact_staff', {targetStaff: st.name, message: inp.value.trim()});
+      inp.value = '';
+      cForm.classList.add('hidden');
+      showAlert('📩 Mesaj trimis către ' + st.name + ' (notificat la tot Staff-ul).');
+    };
+
+    card.append(top, duties, cForm);
+    container.appendChild(card);
+  });
+}
+
+function openReportModal(prefillUser){
+  openModal('🚩 Raportează un Utilizator', (container) => {
+    container.innerHTML = '<div class="hint">Raportul tău va fi trimis instant către toți membrii Staff (Fondatori, Admini, Moderatori).</div>'
+      + '<label>Numele utilizatorului raportat<input id="repUserInp" type="text" maxlength="24" value="' + escapeHtml(prefillUser || '') + '" placeholder="Ex: NumeUtilizator" /></label>'
+      + '<label>Motivul raportării<select id="repReasonSel"><option value="Limbaj licențios">Limbaj licențios</option><option value="Spam / Reclamă">Spam / Reclamă</option><option value="Hărțuire / Jigniri">Hărțuire / Jigniri</option><option value="Altul">Altul</option></select></label>'
+      + '<label>Detalii (opțional)<textarea id="repDetInp" rows="3" maxlength="300" placeholder="Descrie pe scurt ce s-a întâmplat..."></textarea></label>'
+      + '<button id="repSendBtn" class="btn-d" type="button">🚩 Trimite Raportul către Staff</button>';
+    container.querySelector('#repSendBtn').onclick = () => {
+      const u = container.querySelector('#repUserInp').value.trim();
+      if(!u){ showAlert('Scrie numele utilizatorului raportat.'); return; }
+      send('submit_report', {
+        reportedUser: u,
+        reason: container.querySelector('#repReasonSel').value,
+        details: container.querySelector('#repDetInp').value.trim()
+      });
+      modalBackdrop.classList.add('hidden');
+    };
+  });
+}
+
+function openReviewsModal(){
+  openModal('⭐ Recenzii & Propuneri — Haimana Radio (Public)', (container) => {
+    container.id = 'reviewsModalBody';
+    renderReviewsContent(container);
+  });
+}
+
+function renderReviewsContent(container){
+  container.innerHTML = '';
+  const form = document.createElement('div');
+  form.className = 'card-item';
+  form.innerHTML = '<strong>Lasă o recenzie sau o propunere (vizibilă tuturor)</strong>'
+    + '<div class="row" style="margin-top:6px;flex-wrap:wrap">'
+    + '<select id="revKindSel" style="width:130px"><option value="recenzie">⭐ Recenzie</option><option value="propunere">💡 Propunere</option></select>'
+    + '<select id="revRatingSel" style="width:120px"><option value="5">⭐⭐⭐⭐⭐ (5)</option><option value="4">⭐⭐⭐⭐ (4)</option><option value="3">⭐⭐⭐ (3)</option><option value="2">⭐⭐ (2)</option><option value="1">⭐ (1)</option></select>'
+    + '</div>'
+    + '<div class="row"><input id="revTextInp" type="text" maxlength="300" placeholder="Scrie părerea sau propunerea ta..." style="flex:1" />'
+    + '<button id="revSendBtn" class="btn-p btn-xs" type="button">Publică</button></div>';
+  form.querySelector('#revSendBtn').onclick = () => {
+    const txt = form.querySelector('#revTextInp').value.trim();
+    if(!txt) return;
+    send('add_review', {
+      kind: form.querySelector('#revKindSel').value,
+      rating: Number(form.querySelector('#revRatingSel').value) || 5,
+      text: txt
+    });
+    form.querySelector('#revTextInp').value = '';
   };
+  container.appendChild(form);
+
+  if(!reviewsList || reviewsList.length === 0){
+    const p = document.createElement('div'); p.className = 'hint'; p.textContent = 'Fii primul care lasă o recenzie sau propunere!'; container.appendChild(p);
+    return;
+  }
+  reviewsList.forEach(rv => {
+    const card = document.createElement('div');
+    card.className = 'card-item';
+    const stars = rv.kind === 'recenzie' ? ('⭐'.repeat(Math.max(1, Math.min(5, rv.rating || 5))) + ' ') : '💡 Propunere — ';
+    card.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px">'
+      + '<span>' + stars + '<strong>' + escapeHtml(rv.username) + '</strong></span>'
+      + '<span class="m-time">' + fDateTime(rv.created_at) + '</span></div>'
+      + '<div style="margin-top:4px">' + escapeHtml(rv.text) + '</div>'
+      + (rv.founder_reply ? '<div style="margin-top:6px;padding:5px 8px;border-left:3px solid #ffd43b;background:rgba(255,212,59,0.1);border-radius:4px;font-size:.76rem"><strong>👑 Răspuns Fondator:</strong> ' + escapeHtml(rv.founder_reply) + '</div>' : '');
+
+    if(isFounder()){
+      const fRow = document.createElement('div');
+      fRow.className = 'row';
+      fRow.style.marginTop = '6px';
+      fRow.innerHTML = '<input type="text" maxlength="250" placeholder="Răspuns oficial Fondator..." value="' + escapeHtml(rv.founder_reply || '') + '" style="flex:1;font-size:.74rem" />'
+        + '<button class="btn-ok btn-xs f-rep-btn" type="button">👑 Răspunde</button>'
+        + '<button class="btn-d btn-xs f-del-btn" type="button">🗑️ Șterge</button>';
+      fRow.querySelector('.f-rep-btn').onclick = () => {
+        send('founder_reply_review', {id: rv.id, reply: fRow.querySelector('input').value.trim()});
+      };
+      fRow.querySelector('.f-del-btn').onclick = () => {
+        if(confirm('Ștergi această recenzie/propunere?')) send('delete_review', {id: rv.id});
+      };
+      card.appendChild(fRow);
+    }
+    container.appendChild(card);
+  });
+}
+
+function insertUserTag(username){
+  if(!username) return;
+  const tag = '@' + username;
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(tag).catch(() => {});
+  }
+  const cur = mInput.value.trim();
+  if(!cur.toLowerCase().includes(tag.toLowerCase())){
+    mInput.value = (cur ? cur + ' ' : '') + tag + ' ';
+  }
+  mInput.focus();
+  showAlert('🏷️ Etichetat ' + tag + ' — scrie mesajul și apasă Trimite!');
+  if(isMobileLayout()) closeAllDrawers();
 }
 
 function attachLongPressTag(el, username){
@@ -4983,18 +5615,8 @@ function attachLongPressTag(el, username){
     timer = setTimeout(() => {
       fired = true;
       el.classList.remove('pressing');
-      const tag = '@' + username;
-      if(navigator.clipboard && navigator.clipboard.writeText){
-        navigator.clipboard.writeText(tag).catch(() => {});
-      }
-      const cur = mInput.value.trim();
-      if(!cur.toLowerCase().includes(tag.toLowerCase())){
-        mInput.value = (cur ? cur + ' ' : '') + tag + ' ';
-      }
-      mInput.focus();
-      showAlert('🏷️ Ai etichetat pe ' + tag + ' (copiat automat în mesaj).');
-      if(isMobileLayout()) closeAllDrawers();
-    }, 2000);
+      insertUserTag(username);
+    }, 650);
   };
   const cancel = () => {
     if(timer){ clearTimeout(timer); timer = null; }
@@ -5126,9 +5748,15 @@ function playBeep(){
   } catch(_){}
 }
 
-function applyBackground(enabled){
-  if(enabled){
-    bgLayer.style.backgroundImage = "url('/api/bg?t=" + Date.now() + "'), radial-gradient(circle at 50% 35%, rgba(255,85,0,0.22), rgba(11,14,20,0.88) 65%)";
+let lastBgState = null;
+let bgVersionTs = Date.now();
+function applyBackground(enabled, forceReload){
+  const flag = !!enabled;
+  if(!forceReload && lastBgState === flag) return;
+  lastBgState = flag;
+  if(forceReload) bgVersionTs = Date.now();
+  if(flag){
+    bgLayer.style.backgroundImage = "url('/api/bg?t=" + bgVersionTs + "'), radial-gradient(circle at 50% 35%, rgba(255,85,0,0.22), rgba(11,14,20,0.88) 65%)";
   } else {
     bgLayer.style.backgroundImage = "radial-gradient(circle at 50% 35%, rgba(255,85,0,0.16), rgba(11,14,20,0.92) 65%), repeating-linear-gradient(90deg, rgba(255,255,255,0.02) 0 1px, transparent 1px 28px), repeating-linear-gradient(0deg, rgba(255,255,255,0.02) 0 1px, transparent 1px 28px)";
   }
@@ -5716,6 +6344,20 @@ function renderMsg(m, isLive){
       mInput.focus();
     };
     r.appendChild(repBtn);
+    const tagBtn = document.createElement('button');
+    tagBtn.type = 'button';
+    tagBtn.className = 'tag-quick-btn';
+    tagBtn.textContent = '@';
+    tagBtn.title = 'Etichetează pe ' + m.username + ' (1 click)';
+    tagBtn.onclick = () => insertUserTag(m.username);
+    r.appendChild(tagBtn);
+    const flgBtn = document.createElement('button');
+    flgBtn.type = 'button';
+    flgBtn.className = 'del-btn';
+    flgBtn.textContent = '🚩';
+    flgBtn.title = 'Raportează pe ' + m.username;
+    flgBtn.onclick = () => openReportModal(m.username);
+    r.appendChild(flgBtn);
   }
   const canDeleteThis = !m.deleted && ((isAdmin()) || (me && me.role === 'moderator' && m.role !== 'admin'));
   if(canDeleteThis){
@@ -5881,6 +6523,12 @@ function syncMobileMenuVisibility(){
 
 document.getElementById('mBtnLeaderboard').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openLeaderboardBtn').click(); };
 document.getElementById('mBtnDedications').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openDedicationsBtn').click(); };
+document.getElementById('openStaffDirBtn').onclick = openStaffDirectoryModal;
+document.getElementById('openReviewsBtn').onclick = openReviewsModal;
+document.getElementById('openReportBtn').onclick = () => openReportModal('');
+document.getElementById('mBtnStaffDir').onclick = () => { mobMenuPop.classList.add('hidden'); openStaffDirectoryModal(); };
+document.getElementById('mBtnReviews').onclick = () => { mobMenuPop.classList.add('hidden'); openReviewsModal(); };
+document.getElementById('mBtnReport').onclick = () => { mobMenuPop.classList.add('hidden'); openReportModal(''); };
 document.getElementById('mBtnSongs').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openSongsBtn').click(); };
 document.getElementById('mBtnTransfer').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openTransferBtn').click(); };
 document.getElementById('mBtnVault').onclick = () => { mobMenuPop.classList.add('hidden'); document.getElementById('openVaultBtn').click(); };
@@ -6769,13 +7417,13 @@ bgFileInput.onchange = async () => {
   fd.append('image', f);
   const resp = await fetch('/api/bg/upload', {method:'POST', headers:{'X-Admin-Secret': lastSecretUsed}, body:fd});
   const res = await resp.json();
-  if(res.ok){ applyBackground(true); showAlert('Fundal actualizat.'); }
+  if(res.ok){ applyBackground(true, true); showAlert('Fundal actualizat.'); }
   bgFileInput.value = '';
 };
 document.getElementById('bgRemoveBtn').onclick = async () => {
   const resp = await fetch('/api/bg/remove', {method:'POST', headers:{'X-Admin-Secret': lastSecretUsed}});
   const res = await resp.json();
-  if(res.ok){ applyBackground(false); showAlert('Fundal eliminat.'); }
+  if(res.ok){ applyBackground(false, true); showAlert('Fundal eliminat.'); }
 };
 
 const avatarFileInput = document.getElementById('avatarFileInput');
@@ -6876,6 +7524,10 @@ function handleWSMessage(ev){
     songHistory = pkt.data.songHistory || [];
     dedications = pkt.data.dedications || [];
     if(pkt.data.leaderboard) leaderboardData = pkt.data.leaderboard;
+    if(pkt.data.staffDirectory) staffDirectory = pkt.data.staffDirectory;
+    if(pkt.data.reviews) reviewsList = pkt.data.reviews;
+    if(pkt.data.staffContacts) staffContacts = pkt.data.staffContacts;
+    if(pkt.data.userReports) userReports = pkt.data.userReports;
     customLinks = pkt.data.customLinks || [];
     symbols = pkt.data.symbols || [];
     badWords = pkt.data.badWords || [];
@@ -7063,6 +7715,32 @@ function handleWSMessage(ev){
       playBeep();
     }
   }
+  if(pkt.type === 'staff_directory_update'){
+    staffDirectory = pkt.data || [];
+    const c = document.getElementById('staffDirModalBody');
+    if(c && !modalBackdrop.classList.contains('hidden')) renderStaffDirContent(c);
+  }
+  if(pkt.type === 'staff_contacts_update'){
+    staffContacts = pkt.data || [];
+    renderStaffReqPill();
+    if(canMod() && staffContacts.length > 0){
+      showAlert('📩 Mesaj nou de contact către Staff!');
+      playBeep();
+    }
+  }
+  if(pkt.type === 'reports_update'){
+    userReports = pkt.data || [];
+    renderStaffReqPill();
+    if(canMod() && userReports.length > 0){
+      showAlert('🚩 Raport nou de la un utilizator!');
+      playBeep();
+    }
+  }
+  if(pkt.type === 'reviews_update'){
+    reviewsList = pkt.data || [];
+    const c = document.getElementById('reviewsModalBody');
+    if(c && !modalBackdrop.classList.contains('hidden')) renderReviewsContent(c);
+  }
 
   if(pkt.type === 'my_vault_perms'){
     myVaultPerms = pkt.data || myVaultPerms;
@@ -7121,7 +7799,7 @@ function handleWSMessage(ev){
   }
 
   if(pkt.type === 'staff_keys_update') renderStaffKeys(pkt.data);
-  if(pkt.type === 'bg_update') applyBackground(!!pkt.data.hasCustomBg);
+  if(pkt.type === 'bg_update') applyBackground(!!pkt.data.hasCustomBg, true);
 
   if(pkt.type === 'message_deleted'){
     const el = msgs.querySelector('[data-id="'+pkt.data.id+'"]');
@@ -7217,7 +7895,18 @@ function handleWSMessage(ev){
       bg.className = 'badge r-' + u.role;
       bg.textContent = rLabel(u.role);
 
-      li.append(left, bg);
+      const rightWrap = document.createElement('div');
+      rightWrap.style.display = 'flex';
+      rightWrap.style.alignItems = 'center';
+      rightWrap.style.gap = '4px';
+      const uTagBtn = document.createElement('button');
+      uTagBtn.type = 'button';
+      uTagBtn.className = 'tag-quick-btn';
+      uTagBtn.textContent = '@';
+      uTagBtn.title = 'Etichetează pe ' + u.username;
+      uTagBtn.onclick = (ev) => { ev.stopPropagation(); insertUserTag(u.username); };
+      rightWrap.append(uTagBtn, bg);
+      li.append(left, rightWrap);
 
       if(canMod()){
         li.style.cursor = 'pointer';
