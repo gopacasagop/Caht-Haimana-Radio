@@ -1,9 +1,11 @@
 package main
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -12,6 +14,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -2843,7 +2846,7 @@ func (h *Hub) getDiskUsage() map[string]int64 {
 	}
 }
 
-func sanitizeAvatarKey(username string) string {
+func legacyAvatarKey(username string) string {
 	u := strings.ToLower(strings.TrimSpace(username))
 	var b strings.Builder
 	for _, r := range u {
@@ -2860,19 +2863,29 @@ func sanitizeAvatarKey(username string) string {
 	return res
 }
 
+func sanitizeAvatarKey(username string) string {
+	u := strings.ToLower(strings.TrimSpace(username))
+	if u == "" {
+		return "user"
+	}
+	sum := sha256.Sum256([]byte(u))
+	return "av_" + hex.EncodeToString(sum[:12])
+}
+
 func (h *Hub) findAvatarFile(username string) string {
-	key := sanitizeAvatarKey(username)
-	for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp"} {
-		p := filepath.Join(h.avatarsDir, key+ext)
-		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 0 {
-			return p
+	for _, key := range []string{sanitizeAvatarKey(username), legacyAvatarKey(username)} {
+		for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp"} {
+			p := filepath.Join(h.avatarsDir, key+ext)
+			if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 0 {
+				return p
+			}
 		}
 	}
 	return ""
 }
 
 func (h *Hub) handleGetAvatar(w http.ResponseWriter, r *http.Request) {
-	u := cleanUsername(r.URL.Query().Get("u"))
+	u := h.cleanUsernameForUser(r.URL.Query().Get("u"))
 	if u == "" {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -2901,15 +2914,24 @@ func (h *Hub) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	sender := cleanUsername(r.Header.Get("X-Sender"))
-	if sender == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Utilizator necunoscut."})
-		return
-	}
 	if err := r.ParseMultipartForm(4 << 20); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Poza este prea mare (maxim 3 MB)."})
+		return
+	}
+	rawSender := strings.TrimSpace(r.FormValue("sender"))
+	if rawSender == "" {
+		hdr := strings.TrimSpace(r.Header.Get("X-Sender"))
+		if decoded, err := url.QueryUnescape(hdr); err == nil && decoded != "" {
+			rawSender = decoded
+		} else {
+			rawSender = hdr
+		}
+	}
+	sender := h.cleanUsernameForUser(rawSender)
+	if sender == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Utilizator necunoscut."})
 		return
 	}
 	file, header, err := r.FormFile("avatar")
@@ -2925,8 +2947,10 @@ func (h *Hub) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 		ext = ".jpg"
 	}
 	key := sanitizeAvatarKey(sender)
+	legKey := legacyAvatarKey(sender)
 	for _, oldExt := range []string{".jpg", ".jpeg", ".png", ".webp"} {
 		_ = os.Remove(filepath.Join(h.avatarsDir, key+oldExt))
+		_ = os.Remove(filepath.Join(h.avatarsDir, legKey+oldExt))
 	}
 	outPath := filepath.Join(h.avatarsDir, key+ext)
 	out, err := os.Create(outPath)
@@ -10804,8 +10828,9 @@ avatarFileInput.onchange = async () => {
   if(f.size > 3 * 1024 * 1024){ showAlert('Poza de profil trebuie să aibă maxim 3 MB.'); avatarFileInput.value = ''; return; }
   const fd = new FormData();
   fd.append('avatar', f);
+  fd.append('sender', me.username);
   try{
-    const resp = await fetch('/api/avatar/upload', {method:'POST', headers:{'X-Sender': me.username}, body:fd});
+    const resp = await fetch('/api/avatar/upload', {method:'POST', headers:{'X-Sender': encodeURIComponent(me.username)}, body:fd});
     const res = await resp.json();
     if(res.ok){
       avatarCacheBust[me.username.toLowerCase()] = res.ts || Date.now();
