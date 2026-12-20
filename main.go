@@ -36,7 +36,7 @@ const (
 	maxBgBytes       = 20 << 20 // 20 MB
 )
 
-var safeImageExts = []string{".jpg", ".jpeg", ".jfif", ".png", ".webp", ".gif", ".avif", ".bmp", ".ico"}
+var safeImageExts = []string{".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".apng", ".webp", ".gif", ".avif", ".bmp", ".dib", ".ico"}
 
 func isSafeImageExt(ext string) bool {
 	for _, e := range safeImageExts {
@@ -51,13 +51,15 @@ func imageContentType(ext string) string {
 	switch strings.ToLower(ext) {
 	case ".png":
 		return "image/png"
+	case ".apng":
+		return "image/apng"
 	case ".webp":
 		return "image/webp"
 	case ".gif":
 		return "image/gif"
 	case ".avif":
 		return "image/avif"
-	case ".bmp":
+	case ".bmp", ".dib":
 		return "image/bmp"
 	case ".ico":
 		return "image/x-icon"
@@ -412,6 +414,29 @@ type IncomingEvent struct {
 	Data json.RawMessage `json:"data"`
 }
 
+type BgImageItem struct {
+	ID        int64  `json:"id"`
+	Filename  string `json:"filename"`
+	Title     string `json:"title"`
+	Ext       string `json:"ext"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+type BgStatePayload struct {
+	HasCustomBg  bool          `json:"hasCustomBg"`
+	CurrentID    int64         `json:"currentId"`
+	CurrentURL   string        `json:"currentUrl"`
+	Random       bool          `json:"random"`
+	IntervalMin  int           `json:"intervalMin"`
+	RemainingSec int           `json:"remainingSec"`
+	OnTrack      bool          `json:"onTrack"`
+	Fit          string        `json:"fit"`
+	Fade         bool          `json:"fade"`
+	Opacity      int           `json:"opacity"`
+	Images       []BgImageItem `json:"images"`
+	TS           int64         `json:"ts"`
+}
+
 type Hub struct {
 	mu           sync.RWMutex
 	db           *sql.DB
@@ -419,6 +444,8 @@ type Hub struct {
 	transfersDir string
 	vaultDir     string
 	avatarsDir   string
+	bgDir        string
+	bgRemainingSec int
 	exportsDir   string
 	backupsDir   string
 	voiceDir      string
@@ -455,6 +482,7 @@ func main() {
 	transfersDir := filepath.Join(baseDir, "transfers_10gb")
 	vaultDir := filepath.Join(baseDir, "vault_5gb")
 	avatarsDir := filepath.Join(baseDir, "avatars")
+	bgDir := filepath.Join(baseDir, "backgrounds")
 	exportsDir := filepath.Join(baseDir, "exports_ip_monitor")
 	backupsDir := filepath.Join(baseDir, "backups")
 	voiceDir := filepath.Join(baseDir, "voice_notes")
@@ -462,6 +490,7 @@ func main() {
 	_ = os.MkdirAll(transfersDir, 0755)
 	_ = os.MkdirAll(vaultDir, 0755)
 	_ = os.MkdirAll(avatarsDir, 0755)
+	_ = os.MkdirAll(bgDir, 0755)
 	_ = os.MkdirAll(exportsDir, 0755)
 	_ = os.MkdirAll(backupsDir, 0755)
 	_ = os.MkdirAll(voiceDir, 0755)
@@ -485,6 +514,7 @@ func main() {
 		transfersDir: transfersDir,
 		vaultDir:     vaultDir,
 		avatarsDir:   avatarsDir,
+		bgDir:        bgDir,
 		exportsDir:    exportsDir,
 		backupsDir:    backupsDir,
 		voiceDir:      voiceDir,
@@ -508,6 +538,7 @@ func main() {
 	hub.loadBadWordsFromDBOrFile()
 	hub.loadStateFromDB()
 	hub.runRetentionCleanup()
+	hub.migrateLegacyBg()
 
 	go hub.retentionWorker()
 	go hub.autoTrackWorker()
@@ -518,6 +549,7 @@ func main() {
 	go hub.dailyBackupWorker()
 	go hub.trafficStatsWorker()
 	go hub.musicPrefsExportWorker()
+	go hub.bgTimerWorker()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", hub.handleChatPage)
@@ -535,6 +567,13 @@ func main() {
 	mux.HandleFunc("/api/bg", hub.handleGetBg)
 	mux.HandleFunc("/api/bg/upload", hub.handleUploadBg)
 	mux.HandleFunc("/api/bg/remove", hub.handleRemoveBg)
+	mux.HandleFunc("/api/bg/state", hub.handleGetBgState)
+	mux.HandleFunc("/api/bg/scan", hub.handleScanBgFolder)
+	mux.HandleFunc("/api/bg/select", hub.handleSelectBg)
+	mux.HandleFunc("/api/bg/delete", hub.handleDeleteBg)
+	mux.HandleFunc("/api/bg/clear", hub.handleClearBg)
+	mux.HandleFunc("/api/bg/next", hub.handleNextBg)
+	mux.HandleFunc("/api/bg/settings", hub.handleUpdateBgSettings)
 	mux.HandleFunc("/api/avatar", hub.handleGetAvatar)
 	mux.HandleFunc("/api/avatar/upload", hub.handleUploadAvatar)
 	mux.HandleFunc("/api/tracks/import", hub.handleImportTracks)
@@ -1019,7 +1058,21 @@ func initDB(db *sql.DB, defaultSlow int) error {
 		return err
 	}
 
+	_, _ = db.Exec(`CREATE TABLE IF NOT EXISTS bg_images (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		filename TEXT NOT NULL UNIQUE,
+		title TEXT NOT NULL,
+		ext TEXT NOT NULL,
+		created_at INTEGER NOT NULL
+	)`)
 	_, _ = db.Exec(`INSERT INTO settings (key, value) VALUES ('auto_track_sec', '1') ON CONFLICT(key) DO NOTHING`)
+	_, _ = db.Exec(`INSERT INTO settings (key, value) VALUES ('bg_random', '0') ON CONFLICT(key) DO NOTHING`)
+	_, _ = db.Exec(`INSERT INTO settings (key, value) VALUES ('bg_interval_min', '0') ON CONFLICT(key) DO NOTHING`)
+	_, _ = db.Exec(`INSERT INTO settings (key, value) VALUES ('bg_on_track', '0') ON CONFLICT(key) DO NOTHING`)
+	_, _ = db.Exec(`INSERT INTO settings (key, value) VALUES ('bg_fit', 'cover') ON CONFLICT(key) DO NOTHING`)
+	_, _ = db.Exec(`INSERT INTO settings (key, value) VALUES ('bg_fade', '1') ON CONFLICT(key) DO NOTHING`)
+	_, _ = db.Exec(`INSERT INTO settings (key, value) VALUES ('bg_opacity', '75') ON CONFLICT(key) DO NOTHING`)
+	_, _ = db.Exec(`INSERT INTO settings (key, value) VALUES ('bg_current_id', '0') ON CONFLICT(key) DO NOTHING`)
 	return nil
 }
 
@@ -2131,6 +2184,9 @@ func (h *Hub) addSongsToHistory(songs []string, setFirstAsNowPlaying bool) {
 		"songHistory": histCopy,
 		"songVotes":   h.getCurrentSongVotes(),
 	})
+	if setFirstAsNowPlaying && h.getSettingStr("bg_on_track", "0") == "1" {
+		go h.advanceBgImage()
+	}
 }
 
 func (h *Hub) findCustomBgFile() string {
@@ -2168,21 +2224,245 @@ func (h *Hub) setBgEnabled(enabled bool) {
 	_, _ = h.db.Exec(`INSERT INTO settings (key, value) VALUES ('bg_enabled', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, v)
 }
 
+func (h *Hub) getSettingStr(key, def string) string {
+	var val string
+	if err := h.db.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&val); err != nil {
+		return def
+	}
+	return val
+}
+
+func (h *Hub) setSettingStr(key, val string) {
+	_, _ = h.db.Exec(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, val)
+}
+
+func (h *Hub) migrateLegacyBg() {
+	var cnt int
+	_ = h.db.QueryRow(`SELECT COUNT(*) FROM bg_images`).Scan(&cnt)
+	if cnt > 0 {
+		return
+	}
+	legacy := h.findCustomBgFile()
+	if legacy == "" {
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(legacy))
+	if !isSafeImageExt(ext) {
+		return
+	}
+	fname := fmt.Sprintf("bg_legacy_%d%s", time.Now().UnixNano(), ext)
+	dst := filepath.Join(h.bgDir, fname)
+	if in, err := os.Open(legacy); err == nil {
+		defer in.Close()
+		if out, err2 := os.Create(dst); err2 == nil {
+			_, _ = io.Copy(out, in)
+			_ = out.Close()
+			title := strings.TrimSuffix(filepath.Base(legacy), filepath.Ext(legacy))
+			res, _ := h.db.Exec(`INSERT OR IGNORE INTO bg_images (filename, title, ext, created_at) VALUES (?, ?, ?, ?)`,
+				fname, title, strings.ToUpper(strings.TrimPrefix(ext, ".")), time.Now().UnixMilli())
+			if id, err3 := res.LastInsertId(); err3 == nil && id > 0 {
+				h.setSettingStr("bg_current_id", strconv.FormatInt(id, 10))
+			}
+		}
+	}
+}
+
+func (h *Hub) getBgImages() []BgImageItem {
+	rows, err := h.db.Query(`SELECT id, filename, title, ext, created_at FROM bg_images ORDER BY id ASC`)
+	if err != nil {
+		return []BgImageItem{}
+	}
+	defer rows.Close()
+	out := []BgImageItem{}
+	for rows.Next() {
+		var it BgImageItem
+		if err := rows.Scan(&it.ID, &it.Filename, &it.Title, &it.Ext, &it.CreatedAt); err == nil {
+			if st, e := os.Stat(filepath.Join(h.bgDir, filepath.Base(it.Filename))); e == nil && !st.IsDir() {
+				out = append(out, it)
+			}
+		}
+	}
+	return out
+}
+
+func (h *Hub) getBgState() BgStatePayload {
+	imgs := h.getBgImages()
+	curID, _ := strconv.ParseInt(h.getSettingStr("bg_current_id", "0"), 10, 64)
+	enabled := h.isBgEnabled()
+	rnd := h.getSettingStr("bg_random", "0") == "1"
+	intMin, _ := strconv.Atoi(h.getSettingStr("bg_interval_min", "0"))
+	onTrack := h.getSettingStr("bg_on_track", "0") == "1"
+	fit := h.getSettingStr("bg_fit", "cover")
+	if fit != "contain" {
+		fit = "cover"
+	}
+	fade := h.getSettingStr("bg_fade", "1") != "0"
+	op, err := strconv.Atoi(h.getSettingStr("bg_opacity", "75"))
+	if err != nil {
+		op = 75
+	}
+	if op < 0 {
+		op = 0
+	}
+	if op > 100 {
+		op = 100
+	}
+
+	var curURL string
+	hasBg := false
+	if enabled && len(imgs) > 0 && curID > 0 {
+		found := false
+		for _, it := range imgs {
+			if it.ID == curID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			curID = imgs[0].ID
+			h.setSettingStr("bg_current_id", strconv.FormatInt(curID, 10))
+		}
+		hasBg = true
+		curURL = fmt.Sprintf("/api/bg?id=%d", curID)
+	}
+
+	h.mu.RLock()
+	rem := h.bgRemainingSec
+	h.mu.RUnlock()
+
+	return BgStatePayload{
+		HasCustomBg:  hasBg,
+		CurrentID:    curID,
+		CurrentURL:   curURL,
+		Random:       rnd,
+		IntervalMin:  intMin,
+		RemainingSec: rem,
+		OnTrack:      onTrack,
+		Fit:          fit,
+		Fade:         fade,
+		Opacity:      op,
+		Images:       imgs,
+		TS:           time.Now().UnixMilli(),
+	}
+}
+
+func (h *Hub) broadcastBgState() {
+	st := h.getBgState()
+	h.broadcast("bg_state", st)
+	h.broadcast("bg_update", map[string]any{"hasCustomBg": st.HasCustomBg, "ts": st.TS})
+}
+
+func (h *Hub) advanceBgImage() {
+	imgs := h.getBgImages()
+	if len(imgs) == 0 {
+		return
+	}
+	curID, _ := strconv.ParseInt(h.getSettingStr("bg_current_id", "0"), 10, 64)
+	curIdx := -1
+	for i, it := range imgs {
+		if it.ID == curID {
+			curIdx = i
+			break
+		}
+	}
+	rnd := h.getSettingStr("bg_random", "0") == "1"
+	var nextIdx int
+	if len(imgs) == 1 {
+		nextIdx = 0
+	} else if rnd {
+		nextIdx = rand.Intn(len(imgs))
+		if nextIdx == curIdx {
+			nextIdx = (nextIdx + 1) % len(imgs)
+		}
+	} else {
+		nextIdx = (curIdx + 1) % len(imgs)
+	}
+	h.setSettingStr("bg_current_id", strconv.FormatInt(imgs[nextIdx].ID, 10))
+	h.setBgEnabled(true)
+	intMin, _ := strconv.Atoi(h.getSettingStr("bg_interval_min", "0"))
+	h.mu.Lock()
+	h.bgRemainingSec = intMin * 60
+	h.mu.Unlock()
+	h.broadcastBgState()
+}
+
+func (h *Hub) bgTimerWorker() {
+	intMin, _ := strconv.Atoi(h.getSettingStr("bg_interval_min", "0"))
+	if intMin > 0 {
+		h.mu.Lock()
+		h.bgRemainingSec = intMin * 60
+		h.mu.Unlock()
+	}
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		curMin, _ := strconv.Atoi(h.getSettingStr("bg_interval_min", "0"))
+		if curMin <= 0 {
+			continue
+		}
+		var cnt int
+		_ = h.db.QueryRow(`SELECT COUNT(*) FROM bg_images`).Scan(&cnt)
+		if cnt <= 1 {
+			continue
+		}
+		h.mu.Lock()
+		if h.bgRemainingSec <= 0 {
+			h.bgRemainingSec = curMin * 60
+		}
+		h.bgRemainingSec--
+		rem := h.bgRemainingSec
+		h.mu.Unlock()
+		if rem <= 0 {
+			h.advanceBgImage()
+		}
+	}
+}
+
+func (h *Hub) handleGetBgState(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(h.getBgState())
+}
+
 func (h *Hub) handleGetBg(w http.ResponseWriter, r *http.Request) {
-	if !h.isBgEnabled() {
+	idStr := strings.TrimSpace(r.URL.Query().Get("id"))
+	var targetPath string
+	if idStr != "" {
+		if id, err := strconv.ParseInt(idStr, 10, 64); err == nil && id > 0 {
+			var fname string
+			if err := h.db.QueryRow(`SELECT filename FROM bg_images WHERE id = ?`, id).Scan(&fname); err == nil {
+				targetPath = filepath.Join(h.bgDir, filepath.Base(fname))
+			}
+		}
+	} else {
+		if !h.isBgEnabled() {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		curID, _ := strconv.ParseInt(h.getSettingStr("bg_current_id", "0"), 10, 64)
+		if curID > 0 {
+			var fname string
+			if err := h.db.QueryRow(`SELECT filename FROM bg_images WHERE id = ?`, curID).Scan(&fname); err == nil {
+				targetPath = filepath.Join(h.bgDir, filepath.Base(fname))
+			}
+		}
+		if targetPath == "" {
+			targetPath = h.findCustomBgFile()
+		}
+	}
+	if targetPath == "" {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	bgPath := h.findCustomBgFile()
-	if bgPath == "" {
+	if st, err := os.Stat(targetPath); err != nil || st.IsDir() {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	ext := strings.ToLower(filepath.Ext(bgPath))
+	ext := strings.ToLower(filepath.Ext(targetPath))
 	w.Header().Set("Content-Type", imageContentType(ext))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "no-store")
-	http.ServeFile(w, r, bgPath)
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	http.ServeFile(w, r, targetPath)
 }
 
 func (h *Hub) handleUploadBg(w http.ResponseWriter, r *http.Request) {
@@ -2194,91 +2474,283 @@ func (h *Hub) handleUploadBg(w http.ResponseWriter, r *http.Request) {
 	secret := strings.TrimSpace(r.Header.Get("X-Admin-Secret"))
 	if !isAdminOrAbove(h.resolveRole(secret)) {
 		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Doar Adminul poate schimba poza de fundal."})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Doar Adminul poate încărca poze de fundal."})
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxBgBytes+(2<<20))
-	if err := r.ParseMultipartForm(maxBgBytes); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Fișier prea mare (maxim 20 MB) sau invalid."})
-		return
-	}
-	file, header, err := r.FormFile("image")
+	mr, err := r.MultipartReader()
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Lipsă imagine."})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Format upload invalid."})
 		return
 	}
-	defer file.Close()
-
-	if header.Size > maxBgBytes {
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Poza de fundal trebuie să aibă maxim 20 MB."})
-		return
-	}
-
-	ext := strings.ToLower(filepath.Ext(header.Filename))
-	if !isSafeImageExt(ext) {
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Format neacceptat. Folosește JPG, JPEG, JFIF, PNG, WebP, GIF, AVIF, BMP sau ICO."})
-		return
-	}
-
-	for _, oldExt := range safeImageExts {
-		_ = os.Remove(filepath.Join(h.baseDir, "bg_custom"+oldExt))
-	}
-
-	outPath := filepath.Join(h.baseDir, "bg_custom"+ext)
-	out, err := os.Create(outPath)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Nu pot salva imaginea local."})
-		return
-	}
-	defer out.Close()
-
-	n, err := io.Copy(out, io.LimitReader(file, maxBgBytes+1))
-	if err != nil {
+	added := 0
+	var firstNewID int64
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			break
+		}
+		origName := strings.TrimSpace(part.FileName())
+		if origName == "" {
+			_ = part.Close()
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(origName))
+		if !isSafeImageExt(ext) {
+			_ = part.Close()
+			continue
+		}
+		base := filepath.Base(strings.ReplaceAll(origName, "\\", "/"))
+		title := strings.TrimSuffix(base, filepath.Ext(base))
+		stored := fmt.Sprintf("bg_%d%s", time.Now().UnixNano(), ext)
+		outPath := filepath.Join(h.bgDir, stored)
+		out, err := os.Create(outPath)
+		if err != nil {
+			_ = part.Close()
+			continue
+		}
+		n, cErr := io.Copy(out, io.LimitReader(part, maxBgBytes+1))
 		_ = out.Close()
-		_ = os.Remove(outPath)
-		w.WriteHeader(http.StatusInternalServerError)
+		_ = part.Close()
+		if cErr != nil || n == 0 || n > maxBgBytes {
+			_ = os.Remove(outPath)
+			continue
+		}
+		res, err := h.db.Exec(`INSERT INTO bg_images (filename, title, ext, created_at) VALUES (?, ?, ?, ?)`,
+			stored, title, strings.ToUpper(strings.TrimPrefix(ext, ".")), time.Now().UnixMilli())
+		if err == nil {
+			if id, e2 := res.LastInsertId(); e2 == nil && firstNewID == 0 {
+				firstNewID = id
+			}
+			added++
+		}
+	}
+	if added == 0 {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Nu s-a încărcat nicio imagine validă (max 20 MB/fișier)."})
 		return
 	}
-	if n > maxBgBytes {
-		_ = out.Close()
-		_ = os.Remove(outPath)
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Poza de fundal depășește limita de 20 MB."})
-		return
+	curID, _ := strconv.ParseInt(h.getSettingStr("bg_current_id", "0"), 10, 64)
+	if (curID <= 0 || added == 1) && firstNewID > 0 {
+		h.setSettingStr("bg_current_id", strconv.FormatInt(firstNewID, 10))
 	}
-
 	h.setBgEnabled(true)
-	h.broadcast("bg_update", map[string]any{"hasCustomBg": true, "ts": time.Now().UnixMilli()})
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "hasCustomBg": true})
+	h.broadcastBgState()
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "added": added, "state": h.getBgState()})
 }
 
-func (h *Hub) handleRemoveBg(w http.ResponseWriter, r *http.Request) {
+func (h *Hub) handleScanBgFolder(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	secret := strings.TrimSpace(r.Header.Get("X-Admin-Secret"))
-	if !isAdminOrAbove(h.resolveRole(secret)) {
+	if !isAdminOrAbove(h.resolveRole(strings.TrimSpace(r.Header.Get("X-Admin-Secret")))) {
 		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Doar Adminul poate elimina poza de fundal."})
 		return
 	}
-	for _, ext := range safeImageExts {
-		_ = os.Remove(filepath.Join(h.baseDir, "bg_custom"+ext))
-		_ = os.Remove(filepath.Join(h.baseDir, "background"+ext))
+	entries, err := os.ReadDir(h.bgDir)
+	if err != nil {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		return
 	}
-	for _, name := range []string{"1 new haimana.jpg", "1 new haimana_2.jpg"} {
-		_ = os.Remove(filepath.Join(h.baseDir, name))
+	added := 0
+	var firstID int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		ext := strings.ToLower(filepath.Ext(name))
+		if !isSafeImageExt(ext) {
+			continue
+		}
+		title := strings.TrimSuffix(name, filepath.Ext(name))
+		res, err := h.db.Exec(`INSERT OR IGNORE INTO bg_images (filename, title, ext, created_at) VALUES (?, ?, ?, ?)`,
+			name, title, strings.ToUpper(strings.TrimPrefix(ext, ".")), time.Now().UnixMilli())
+		if err == nil {
+			if aff, _ := res.RowsAffected(); aff > 0 {
+				added++
+				if id, e2 := res.LastInsertId(); e2 == nil && firstID == 0 {
+					firstID = id
+				}
+			}
+		}
 	}
+	curID, _ := strconv.ParseInt(h.getSettingStr("bg_current_id", "0"), 10, 64)
+	if curID <= 0 && firstID > 0 {
+		h.setSettingStr("bg_current_id", strconv.FormatInt(firstID, 10))
+		h.setBgEnabled(true)
+	}
+	h.broadcastBgState()
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "added": added, "state": h.getBgState()})
+}
+
+func (h *Hub) handleSelectBg(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !isAdminOrAbove(h.resolveRole(strings.TrimSpace(r.Header.Get("X-Admin-Secret")))) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	var req struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.ID <= 0 {
+		h.setSettingStr("bg_current_id", "0")
+		h.setBgEnabled(false)
+	} else {
+		h.setSettingStr("bg_current_id", strconv.FormatInt(req.ID, 10))
+		h.setBgEnabled(true)
+	}
+	intMin, _ := strconv.Atoi(h.getSettingStr("bg_interval_min", "0"))
+	h.mu.Lock()
+	h.bgRemainingSec = intMin * 60
+	h.mu.Unlock()
+	h.broadcastBgState()
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "state": h.getBgState()})
+}
+
+func (h *Hub) handleDeleteBg(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !isAdminOrAbove(h.resolveRole(strings.TrimSpace(r.Header.Get("X-Admin-Secret")))) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	var req struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.ID > 0 {
+		var fname string
+		if err := h.db.QueryRow(`SELECT filename FROM bg_images WHERE id = ?`, req.ID).Scan(&fname); err == nil {
+			_ = os.Remove(filepath.Join(h.bgDir, filepath.Base(fname)))
+		}
+		_, _ = h.db.Exec(`DELETE FROM bg_images WHERE id = ?`, req.ID)
+	}
+	h.broadcastBgState()
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "state": h.getBgState()})
+}
+
+func (h *Hub) handleClearBg(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !isAdminOrAbove(h.resolveRole(strings.TrimSpace(r.Header.Get("X-Admin-Secret")))) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if entries, err := os.ReadDir(h.bgDir); err == nil {
+		for _, e := range entries {
+			_ = os.RemoveAll(filepath.Join(h.bgDir, e.Name()))
+		}
+	}
+	_, _ = h.db.Exec(`DELETE FROM bg_images`)
+	h.setSettingStr("bg_current_id", "0")
 	h.setBgEnabled(false)
-	h.broadcast("bg_update", map[string]any{"hasCustomBg": false, "ts": time.Now().UnixMilli()})
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "hasCustomBg": false})
+	h.mu.Lock()
+	h.bgRemainingSec = 0
+	h.mu.Unlock()
+	h.broadcastBgState()
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "state": h.getBgState()})
+}
+
+func (h *Hub) handleNextBg(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !isAdminOrAbove(h.resolveRole(strings.TrimSpace(r.Header.Get("X-Admin-Secret")))) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	h.advanceBgImage()
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "state": h.getBgState()})
+}
+
+func (h *Hub) handleUpdateBgSettings(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !isAdminOrAbove(h.resolveRole(strings.TrimSpace(r.Header.Get("X-Admin-Secret")))) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	var req struct {
+		Random      *bool   `json:"random"`
+		IntervalMin *int    `json:"intervalMin"`
+		OnTrack     *bool   `json:"onTrack"`
+		Fit         *string `json:"fit"`
+		Fade        *bool   `json:"fade"`
+		Opacity     *int    `json:"opacity"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	b2s := func(b bool) string {
+		if b {
+			return "1"
+		}
+		return "0"
+	}
+	if req.Random != nil {
+		h.setSettingStr("bg_random", b2s(*req.Random))
+	}
+	if req.IntervalMin != nil {
+		m := *req.IntervalMin
+		if m < 0 {
+			m = 0
+		}
+		if m > 360 {
+			m = 360
+		}
+		h.setSettingStr("bg_interval_min", strconv.Itoa(m))
+		h.mu.Lock()
+		h.bgRemainingSec = m * 60
+		h.mu.Unlock()
+	}
+	if req.OnTrack != nil {
+		h.setSettingStr("bg_on_track", b2s(*req.OnTrack))
+	}
+	if req.Fit != nil {
+		f := "cover"
+		if *req.Fit == "contain" {
+			f = "contain"
+		}
+		h.setSettingStr("bg_fit", f)
+	}
+	if req.Fade != nil {
+		h.setSettingStr("bg_fade", b2s(*req.Fade))
+	}
+	if req.Opacity != nil {
+		op := *req.Opacity
+		if op < 0 {
+			op = 0
+		}
+		if op > 100 {
+			op = 100
+		}
+		h.setSettingStr("bg_opacity", strconv.Itoa(op))
+	}
+	h.broadcastBgState()
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "state": h.getBgState()})
+}
+
+func (h *Hub) handleRemoveBg(w http.ResponseWriter, r *http.Request) {
+	h.handleClearBg(w, r)
 }
 
 func (h *Hub) handleImportTracks(w http.ResponseWriter, r *http.Request) {
@@ -4881,6 +5353,7 @@ func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"nowPlaying":        np,
 		"slow_mode_seconds": h.getSlowMode(),
 		"hasCustomBg":       hasBg,
+		"bgState":           h.getBgState(),
 	})
 }
 
@@ -5242,6 +5715,7 @@ func (h *Hub) readPump(c *Client) {
 				"me":              UserInfo{ID: c.id, Username: c.username, Role: c.role, RoomID: c.roomID, SessionAt: c.joinedAt, CanManageAdmins: h.canUserManageAdmins(c.username, c.role)},
 				"slowModeSeconds": h.getSlowMode(),
 				"hasCustomBg":     h.isBgEnabled() && h.findCustomBgFile() != "",
+				"bgState":         h.getBgState(),
 				"nowPlaying":      np,
 				"pinnedMsg":       pin,
 				"songHistory":     hist,
@@ -7711,8 +8185,11 @@ body.mobile-mode .form button{min-height:42px;padding:0 15px;font-size:.88rem}
 </style>
 </head>
 <body>
-<div id="bgLayer" class="bg-layer"></div>
-<div class="bg-overlay"></div>
+<div id="bgWrap" style="position:fixed;inset:0;z-index:0;pointer-events:none;transition:opacity .25s ease">
+  <div id="bgLayerOut" class="bg-layer" style="opacity:0"></div>
+  <div id="bgLayer" class="bg-layer" style="opacity:1"></div>
+</div>
+<div id="bgOverlay" class="bg-overlay"></div>
 
 <div class="wrap">
   <section id="loginBox" class="login">
@@ -8057,11 +8534,22 @@ body.mobile-mode .form button{min-height:42px;padding:0 15px;font-size:.88rem}
           </label>
           <button id="clearBtn" class="btn-d btn-xs" style="width:100%" type="button">Curăță camera curentă</button>
 
-          <h4>🖼️ Fundal Chat</h4>
+          <h4>🖼️ Fundal Chat (Poze & GIF)</h4>
+          <input id="bgFileInput" type="file" multiple accept=".jpg,.jpeg,.jpe,.jfif,.png,.apng,.webp,.gif,.avif,.bmp,.dib,.ico,image/*" class="hidden" />
+          <input id="bgFolderInput" type="file" webkitdirectory directory multiple class="hidden" />
+          <div class="row" style="flex-wrap:wrap">
+            <button id="bgListBtn" class="btn-v btn-xs" style="flex:1" type="button">🖼️ Listă Poze (0)</button>
+            <button id="bgNextBtn" class="btn-w btn-xs" type="button" title="Următoarea poză">⏭</button>
+            <button id="bgOnTrackBtn" class="btn-g btn-xs" style="flex:1" type="button" title="Schimbă poza odată cu melodia">🎵 Cu piesa: OFF</button>
+          </div>
+          <div class="row" style="flex-wrap:wrap">
+            <button id="bgFitBtn" class="btn-ok btn-xs" style="flex:1" type="button" title="Umple tot ecranul (cover) / Întreagă (contain)">⤢ Umple: ON</button>
+            <button id="bgFadeBtn" class="btn-ok btn-xs" style="flex:1" type="button" title="Tranziție lină (fade) între poze">✨ Fade: ON</button>
+          </div>
           <div class="row">
-            <input id="bgFileInput" type="file" accept=".jpg,.jpeg,.jfif,.png,.webp,.gif,.avif,.bmp,.ico,image/jpeg,image/png,image/webp,image/gif,image/avif,image/bmp,image/x-icon" class="hidden" />
-            <button id="bgAddBtn" class="btn-ok btn-xs" style="flex:1" type="button">➕ Poză</button>
-            <button id="bgRemoveBtn" class="btn-d btn-xs" style="flex:1" type="button">🗑️ Scoate</button>
+            <span style="font-size:.7rem;color:var(--m)">Opacitate:</span>
+            <input id="bgOpacitySlider" type="range" min="0" max="100" value="75" style="flex:1;padding:0;accent-color:#c84bff" />
+            <span id="bgOpacityVal" style="font-size:.7rem;width:30px;text-align:right">75%</span>
           </div>
 
         </div>
@@ -8981,23 +9469,106 @@ function playBeep(){
   } catch(_){}
 }
 
-let lastBgState = null;
-let bgVersionTs = Date.now();
+const bgLayerOut = document.getElementById('bgLayerOut');
+const bgWrap = document.getElementById('bgWrap');
+const DEFAULT_BG_GRAD = "radial-gradient(circle at 50% 35%, rgba(255,85,0,0.16), rgba(11,14,20,0.92) 65%), repeating-linear-gradient(90deg, rgba(255,255,255,0.02) 0 1px, transparent 1px 28px), repeating-linear-gradient(0deg, rgba(255,255,255,0.02) 0 1px, transparent 1px 28px)";
+let bgState = {hasCustomBg:false, currentId:0, currentUrl:'', random:false, intervalMin:0, remainingSec:0, onTrack:false, fit:'cover', fade:true, opacity:75, images:[]};
+let activeBgUrlShown = '';
+let bgHasRenderedOnce = false;
+let bgFadeTimer = null;
+
+function fmtBgTime(sec){
+  sec = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return h > 0 ? (h + ':' + String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0')) : (String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0'));
+}
+
+function applyBgState(st){
+  if(!st) return;
+  bgState = st;
+  const fit = st.fit === 'contain' ? 'contain' : 'cover';
+  const op = Math.max(0, Math.min(100, Number(st.opacity ?? 75)));
+  const fade = st.fade !== false;
+  const nextUrl = (st.hasCustomBg && st.currentUrl) ? st.currentUrl : '';
+  const nextImgCss = nextUrl ? ("url('" + nextUrl + "')") : DEFAULT_BG_GRAD;
+
+  if(bgLayer){ bgLayer.style.backgroundSize = fit; }
+  if(bgLayerOut){ bgLayerOut.style.backgroundSize = fit; }
+  if(bgWrap){ bgWrap.style.opacity = String(op / 100); }
+
+  if(nextUrl !== activeBgUrlShown || !bgHasRenderedOnce){
+    const prevCss = bgLayer ? bgLayer.style.backgroundImage : '';
+    if(bgFadeTimer){ clearTimeout(bgFadeTimer); bgFadeTimer = null; }
+    if(fade && bgHasRenderedOnce && bgLayer && bgLayerOut && prevCss){
+      bgLayerOut.style.transition = 'none';
+      bgLayerOut.style.backgroundImage = prevCss;
+      bgLayerOut.style.opacity = '1';
+      bgLayer.style.transition = 'none';
+      bgLayer.style.backgroundImage = nextImgCss;
+      bgLayer.style.opacity = '0';
+      void bgLayer.offsetWidth;
+      bgLayerOut.style.transition = 'opacity 650ms ease-in-out';
+      bgLayer.style.transition = 'opacity 650ms ease-in-out';
+      bgLayerOut.style.opacity = '0';
+      bgLayer.style.opacity = '1';
+      bgFadeTimer = setTimeout(() => { if(bgLayerOut) bgLayerOut.style.backgroundImage = ''; }, 700);
+    } else if(bgLayer){
+      bgLayer.style.transition = 'none';
+      bgLayer.style.backgroundImage = nextImgCss;
+      bgLayer.style.opacity = '1';
+      if(bgLayerOut){ bgLayerOut.style.opacity = '0'; bgLayerOut.style.backgroundImage = ''; }
+    }
+    activeBgUrlShown = nextUrl;
+    bgHasRenderedOnce = true;
+  }
+
+  const listBtn = document.getElementById('bgListBtn');
+  if(listBtn) listBtn.textContent = '🖼️ Listă Poze (' + ((st.images || []).length) + ')';
+  const otBtn = document.getElementById('bgOnTrackBtn');
+  if(otBtn){
+    otBtn.textContent = st.onTrack ? '🎵 Cu piesa: ON' : '🎵 Cu piesa: OFF';
+    otBtn.className = (st.onTrack ? 'btn-ok' : 'btn-g') + ' btn-xs';
+  }
+  const fitBtn = document.getElementById('bgFitBtn');
+  if(fitBtn){
+    const isFill = fit === 'cover';
+    fitBtn.textContent = isFill ? '⤢ Umple: ON' : '⤡ Umple: OFF';
+    fitBtn.className = (isFill ? 'btn-ok' : 'btn-g') + ' btn-xs';
+  }
+  const fadeBtn = document.getElementById('bgFadeBtn');
+  if(fadeBtn){
+    fadeBtn.textContent = fade ? '✨ Fade: ON' : '✨ Fade: OFF';
+    fadeBtn.className = (fade ? 'btn-ok' : 'btn-g') + ' btn-xs';
+  }
+  const sld = document.getElementById('bgOpacitySlider');
+  const val = document.getElementById('bgOpacityVal');
+  if(sld && document.activeElement !== sld) sld.value = String(op);
+  if(val) val.textContent = op + '%';
+
+  const modalBox = document.getElementById('bgListModalBody');
+  if(modalBox && !modalBackdrop.classList.contains('hidden')) renderBgListModalContent(modalBox);
+}
+
 function applyBackground(enabled, forceReload){
-  const flag = !!enabled;
-  if(!forceReload && lastBgState === flag) return;
-  lastBgState = flag;
-  if(forceReload) bgVersionTs = Date.now();
-  if(flag){
-    bgLayer.style.backgroundImage = "url('/api/bg?t=" + bgVersionTs + "'), radial-gradient(circle at 50% 35%, rgba(255,85,0,0.22), rgba(11,14,20,0.88) 65%)";
-  } else {
-    bgLayer.style.backgroundImage = "radial-gradient(circle at 50% 35%, rgba(255,85,0,0.16), rgba(11,14,20,0.92) 65%), repeating-linear-gradient(90deg, rgba(255,255,255,0.02) 0 1px, transparent 1px 28px), repeating-linear-gradient(0deg, rgba(255,255,255,0.02) 0 1px, transparent 1px 28px)";
+  if(forceReload){
+    fetch('/api/bg/state?t=' + Date.now(), {cache:'no-store'}).then(r => r.json()).then(applyBgState).catch(() => {});
   }
 }
 
+setInterval(() => {
+  if(bgState && bgState.intervalMin > 0 && (bgState.images || []).length > 1 && bgState.remainingSec > 0){
+    bgState.remainingSec--;
+    const cd = document.getElementById('bgModalCountdown');
+    if(cd) cd.textContent = '⏱️ ' + fmtBgTime(bgState.remainingSec);
+  }
+}, 1000);
+
 function pollNowPlayingAuto(){
   fetch('/api/health?t=' + Date.now(), {cache: 'no-store'}).then(r => r.json()).then(d => {
-    if(typeof d.hasCustomBg === 'boolean') applyBackground(d.hasCustomBg);
+    if(d.bgState) applyBgState(d.bgState);
+    else if(typeof d.hasCustomBg === 'boolean') applyBackground(d.hasCustomBg);
     if(d.nowPlaying){
       const npEl = document.getElementById('nowPlayingText');
       if(npEl && npEl.textContent !== d.nowPlaying){
@@ -10866,25 +11437,153 @@ document.getElementById('addStaffBtn').onclick = () => {
 };
 
 const bgFileInput = document.getElementById('bgFileInput');
-document.getElementById('bgAddBtn').onclick = () => bgFileInput.click();
-bgFileInput.onchange = async () => {
-  const f = bgFileInput.files && bgFileInput.files[0];
-  if(!f) return;
-  if(f.size > 20 * 1024 * 1024){ showAlert('Poza de fundal trebuie să aibă maxim 20 MB.'); bgFileInput.value = ''; return; }
+const bgFolderInput = document.getElementById('bgFolderInput');
+
+async function postBgJson(url, body){
+  try{
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Admin-Secret': lastSecretUsed},
+      body: JSON.stringify(body || {})
+    });
+    const res = await resp.json();
+    if(res.state) applyBgState(res.state);
+    return res;
+  } catch(_){
+    showAlert('Eroare de rețea la actualizarea fundalului.');
+    return {ok:false};
+  }
+}
+
+async function uploadBgFiles(fileList){
+  const files = Array.from(fileList || []);
+  if(files.length === 0) return;
   const fd = new FormData();
-  fd.append('image', f);
+  let count = 0;
+  for(const f of files){
+    if(f.size > 20 * 1024 * 1024) continue;
+    fd.append('images', f, f.name);
+    count++;
+  }
+  if(count === 0){ showAlert('Fișierele depășesc limita de 20 MB.'); return; }
+  showAlert('⏳ Se încarcă ' + count + ' imagini...');
   try{
     const resp = await fetch('/api/bg/upload', {method:'POST', headers:{'X-Admin-Secret': lastSecretUsed}, body:fd});
     const res = await resp.json();
-    if(res.ok){ applyBackground(true, true); showAlert('Fundal actualizat.'); }
-    else { showAlert(res.error || 'Eroare la încărcarea fundalului.'); }
-  } catch(_){ showAlert('Eroare de rețea la încărcarea fundalului.'); }
-  bgFileInput.value = '';
+    if(res.ok){
+      if(res.state) applyBgState(res.state);
+      showAlert('🖼️ Încărcate ' + res.added + ' imagini în lista de fundal.');
+    } else {
+      showAlert(res.error || 'Eroare la încărcare.');
+    }
+  } catch(_){ showAlert('Eroare de rețea la încărcarea imaginilor.'); }
+}
+
+bgFileInput.onchange = () => { uploadBgFiles(bgFileInput.files); bgFileInput.value = ''; };
+bgFolderInput.onchange = () => { uploadBgFiles(bgFolderInput.files); bgFolderInput.value = ''; };
+
+document.getElementById('bgNextBtn').onclick = () => postBgJson('/api/bg/next', {});
+document.getElementById('bgOnTrackBtn').onclick = () => postBgJson('/api/bg/settings', {onTrack: !bgState.onTrack});
+document.getElementById('bgFitBtn').onclick = () => postBgJson('/api/bg/settings', {fit: bgState.fit === 'contain' ? 'cover' : 'contain'});
+document.getElementById('bgFadeBtn').onclick = () => postBgJson('/api/bg/settings', {fade: !bgState.fade});
+
+let bgOpDebounce = null;
+document.getElementById('bgOpacitySlider').oninput = (e) => {
+  const v = Number(e.target.value) || 0;
+  document.getElementById('bgOpacityVal').textContent = v + '%';
+  if(bgWrap) bgWrap.style.opacity = String(v / 100);
+  clearTimeout(bgOpDebounce);
+  bgOpDebounce = setTimeout(() => postBgJson('/api/bg/settings', {opacity: v}), 180);
 };
-document.getElementById('bgRemoveBtn').onclick = async () => {
-  const resp = await fetch('/api/bg/remove', {method:'POST', headers:{'X-Admin-Secret': lastSecretUsed}});
-  const res = await resp.json();
-  if(res.ok){ applyBackground(false, true); showAlert('Fundal eliminat.'); }
+
+function renderBgListModalContent(container){
+  container.innerHTML = '';
+  const imgs = bgState.images || [];
+  const bar = document.createElement('div');
+  bar.className = 'card-item';
+  bar.style.display = 'flex'; bar.style.flexWrap = 'wrap'; bar.style.gap = '6px'; bar.style.alignItems = 'center';
+
+  const bAdd = document.createElement('button'); bAdd.type='button'; bAdd.className='btn-ok btn-xs'; bAdd.textContent='+Poze';
+  bAdd.onclick = () => bgFileInput.click();
+  const bDir = document.createElement('button'); bDir.type='button'; bDir.className='btn-v btn-xs'; bDir.textContent='+Dosar';
+  bDir.onclick = () => bgFolderInput.click();
+  const bScan = document.createElement('button'); bScan.type='button'; bScan.className='btn-b btn-xs'; bScan.textContent='🔄 Scanează backgrounds/';
+  bScan.onclick = async () => {
+    const r = await postBgJson('/api/bg/scan', {});
+    if(r.ok) showAlert('🔄 Scanare gata: +' + (r.added || 0) + ' imagini din folderul backgrounds/.');
+  };
+  const bOrd = document.createElement('button'); bOrd.type='button'; bOrd.className=(bgState.random?'btn-w':'btn-ok')+' btn-xs';
+  bOrd.textContent = bgState.random ? '🔀 Pe sărite' : '🔁 La rând';
+  bOrd.onclick = () => postBgJson('/api/bg/settings', {random: !bgState.random});
+
+  const sel = document.createElement('select');
+  sel.style.width = '115px'; sel.style.padding = '4px 8px'; sel.style.fontSize = '.74rem';
+  const opts = [[0,'Timer: OFF'],[15,'15 min'],[30,'30 min'],[45,'45 min'],[60,'1 oră'],[90,'1.5 ore'],[120,'2 ore'],[180,'3 ore'],[240,'4 ore'],[300,'5 ore'],[360,'6 ore']];
+  opts.forEach(([val, lbl]) => {
+    const o = document.createElement('option'); o.value = String(val); o.textContent = lbl;
+    if(Number(bgState.intervalMin || 0) === val) o.selected = true;
+    sel.appendChild(o);
+  });
+  sel.onchange = () => postBgJson('/api/bg/settings', {intervalMin: Number(sel.value) || 0});
+
+  const cd = document.createElement('span');
+  cd.id = 'bgModalCountdown';
+  cd.className = 'hint';
+  cd.style.margin = '0 4px';
+  cd.style.color = '#ffd43b';
+  cd.textContent = (bgState.intervalMin > 0 && imgs.length > 1) ? ('⏱️ ' + fmtBgTime(bgState.remainingSec)) : '';
+
+  const bDef = document.createElement('button'); bDef.type='button'; bDef.className='btn-g btn-xs'; bDef.textContent='↺ Implicit';
+  bDef.onclick = () => postBgJson('/api/bg/select', {id: 0});
+  const bClr = document.createElement('button'); bClr.type='button'; bClr.className='btn-d btn-xs'; bClr.textContent='🗑️ Golește';
+  bClr.onclick = () => { if(confirm('Ștergi toate pozele din lista de fundal?')) postBgJson('/api/bg/clear', {}); };
+
+  bar.append(bAdd, bDir, bScan, bOrd, sel, cd, bDef, bClr);
+  container.appendChild(bar);
+
+  const info = document.createElement('div');
+  info.className = 'hint';
+  info.textContent = 'Formate suportate: JPG, JPEG, JPE, JFIF, PNG, BMP, DIB, ICO (fixe) • GIF, WebP animat, APNG, AVIF animat (animate). Pozele se salvează în folderul backgrounds/ lângă .exe.';
+  container.appendChild(info);
+
+  if(imgs.length === 0){
+    const empty = document.createElement('div');
+    empty.className = 'card-item hint';
+    empty.textContent = 'Nu există poze încărcate. Apasă +Poze, +Dosar sau copiază imagini în folderul backgrounds/ și apasă Scanează.';
+    container.appendChild(empty);
+    return;
+  }
+
+  const tbl = document.createElement('table');
+  tbl.innerHTML = '<thead><tr><th style="width:42px">#</th><th>Nume imagine</th><th style="width:65px">Tip</th><th style="width:110px">Acțiuni</th></tr></thead><tbody></tbody>';
+  const tb = tbl.querySelector('tbody');
+  imgs.forEach((it, idx) => {
+    const isAct = bgState.hasCustomBg && it.id === bgState.currentId;
+    const tr = document.createElement('tr');
+    if(isAct) tr.style.background = 'rgba(0,200,255,0.18)';
+    tr.innerHTML = '<td><strong>' + String(idx+1).padStart(2,'0') + '</strong></td>'
+      + '<td>' + (isAct ? '🟢 ' : '') + '<strong>' + escapeHtml(it.title) + '</strong></td>'
+      + '<td><span class="badge r-user">' + escapeHtml(it.ext) + '</span></td>';
+    const td = document.createElement('td');
+    td.style.display = 'flex'; td.style.gap = '4px';
+    const bShow = document.createElement('button'); bShow.type='button'; bShow.className='btn-b btn-xs'; bShow.textContent='▶';
+    bShow.title = 'Afișează acum';
+    bShow.onclick = () => postBgJson('/api/bg/select', {id: it.id});
+    const bDel = document.createElement('button'); bDel.type='button'; bDel.className='btn-d btn-xs'; bDel.textContent='✕';
+    bDel.title = 'Șterge';
+    bDel.onclick = () => postBgJson('/api/bg/delete', {id: it.id});
+    td.append(bShow, bDel);
+    tr.appendChild(td);
+    tb.appendChild(tr);
+  });
+  container.appendChild(tbl);
+}
+
+document.getElementById('bgListBtn').onclick = () => {
+  openModal('🖼️ Listă Poze & GIF-uri Fundal Chat', (container) => {
+    container.id = 'bgListModalBody';
+    renderBgListModalContent(container);
+  });
 };
 
 const avatarFileInput = document.getElementById('avatarFileInput');
@@ -11048,7 +11747,8 @@ function handleWSMessage(ev){
       pinBar.classList.add('hidden');
     }
 
-    if(typeof pkt.data.hasCustomBg === 'boolean') applyBackground(pkt.data.hasCustomBg);
+    if(pkt.data.bgState) applyBgState(pkt.data.bgState);
+    else if(typeof pkt.data.hasCustomBg === 'boolean') applyBackground(pkt.data.hasCustomBg);
     document.getElementById('slowInput').value = pkt.data.slowModeSeconds;
 
     if(canMod()){
@@ -11333,6 +12033,7 @@ function handleWSMessage(ev){
   }
 
   if(pkt.type === 'staff_keys_update') renderStaffKeys(pkt.data);
+  if(pkt.type === 'bg_state') applyBgState(pkt.data);
   if(pkt.type === 'bg_update') applyBackground(!!pkt.data.hasCustomBg, true);
 
   if(pkt.type === 'message_deleted'){
