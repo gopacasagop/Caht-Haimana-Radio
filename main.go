@@ -32,7 +32,39 @@ import (
 const (
 	maxTransferBytes = 10 << 30 // 10 GB
 	maxVaultBytes    = 10 << 30 // 10 GB
+	maxAvatarBytes   = 10 << 20 // 10 MB
+	maxBgBytes       = 20 << 20 // 20 MB
 )
+
+var safeImageExts = []string{".jpg", ".jpeg", ".jfif", ".png", ".webp", ".gif", ".avif", ".bmp", ".ico"}
+
+func isSafeImageExt(ext string) bool {
+	for _, e := range safeImageExts {
+		if ext == e {
+			return true
+		}
+	}
+	return false
+}
+
+func imageContentType(ext string) string {
+	switch strings.ToLower(ext) {
+	case ".png":
+		return "image/png"
+	case ".webp":
+		return "image/webp"
+	case ".gif":
+		return "image/gif"
+	case ".avif":
+		return "image/avif"
+	case ".bmp":
+		return "image/bmp"
+	case ".ico":
+		return "image/x-icon"
+	default:
+		return "image/jpeg"
+	}
+}
 
 type RoleCredential struct {
 	Label  string `json:"label"`
@@ -2102,11 +2134,14 @@ func (h *Hub) addSongsToHistory(songs []string, setFirstAsNowPlaying bool) {
 }
 
 func (h *Hub) findCustomBgFile() string {
-	candidates := []string{
-		"bg_custom.jpg", "bg_custom.jpeg", "bg_custom.png", "bg_custom.webp",
-		"background.jpg", "background.jpeg", "background.png", "background.webp",
-		"1 new haimana.jpg", "1 new haimana_2.jpg",
+	candidates := make([]string, 0, len(safeImageExts)*2+2)
+	for _, ext := range safeImageExts {
+		candidates = append(candidates, "bg_custom"+ext)
 	}
+	for _, ext := range safeImageExts {
+		candidates = append(candidates, "background"+ext)
+	}
+	candidates = append(candidates, "1 new haimana.jpg", "1 new haimana_2.jpg")
 	for _, name := range candidates {
 		p := filepath.Join(h.baseDir, name)
 		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 0 {
@@ -2144,19 +2179,14 @@ func (h *Hub) handleGetBg(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ext := strings.ToLower(filepath.Ext(bgPath))
-	switch ext {
-	case ".png":
-		w.Header().Set("Content-Type", "image/png")
-	case ".webp":
-		w.Header().Set("Content-Type", "image/webp")
-	default:
-		w.Header().Set("Content-Type", "image/jpeg")
-	}
+	w.Header().Set("Content-Type", imageContentType(ext))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeFile(w, r, bgPath)
 }
 
 func (h *Hub) handleUploadBg(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -2167,9 +2197,10 @@ func (h *Hub) handleUploadBg(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Doar Adminul poate schimba poza de fundal."})
 		return
 	}
-	if err := r.ParseMultipartForm(12 << 20); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBgBytes+(2<<20))
+	if err := r.ParseMultipartForm(maxBgBytes); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Fișier prea mare sau invalid."})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Fișier prea mare (maxim 20 MB) sau invalid."})
 		return
 	}
 	file, header, err := r.FormFile("image")
@@ -2180,12 +2211,20 @@ func (h *Hub) handleUploadBg(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	ext := strings.ToLower(filepath.Ext(header.Filename))
-	if ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp" {
-		ext = ".jpg"
+	if header.Size > maxBgBytes {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Poza de fundal trebuie să aibă maxim 20 MB."})
+		return
 	}
 
-	for _, oldExt := range []string{".jpg", ".jpeg", ".png", ".webp"} {
+	ext := strings.ToLower(filepath.Ext(header.Filename))
+	if !isSafeImageExt(ext) {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Format neacceptat. Folosește JPG, JPEG, JFIF, PNG, WebP, GIF, AVIF, BMP sau ICO."})
+		return
+	}
+
+	for _, oldExt := range safeImageExts {
 		_ = os.Remove(filepath.Join(h.baseDir, "bg_custom"+oldExt))
 	}
 
@@ -2198,14 +2237,23 @@ func (h *Hub) handleUploadBg(w http.ResponseWriter, r *http.Request) {
 	}
 	defer out.Close()
 
-	if _, err := io.Copy(out, io.LimitReader(file, 12<<20)); err != nil {
+	n, err := io.Copy(out, io.LimitReader(file, maxBgBytes+1))
+	if err != nil {
+		_ = out.Close()
+		_ = os.Remove(outPath)
 		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if n > maxBgBytes {
+		_ = out.Close()
+		_ = os.Remove(outPath)
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Poza de fundal depășește limita de 20 MB."})
 		return
 	}
 
 	h.setBgEnabled(true)
 	h.broadcast("bg_update", map[string]any{"hasCustomBg": true, "ts": time.Now().UnixMilli()})
-	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "hasCustomBg": true})
 }
 
@@ -2220,7 +2268,11 @@ func (h *Hub) handleRemoveBg(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Doar Adminul poate elimina poza de fundal."})
 		return
 	}
-	for _, name := range []string{"bg_custom.jpg", "bg_custom.jpeg", "bg_custom.png", "bg_custom.webp", "background.jpg", "background.png", "1 new haimana.jpg", "1 new haimana_2.jpg"} {
+	for _, ext := range safeImageExts {
+		_ = os.Remove(filepath.Join(h.baseDir, "bg_custom"+ext))
+		_ = os.Remove(filepath.Join(h.baseDir, "background"+ext))
+	}
+	for _, name := range []string{"1 new haimana.jpg", "1 new haimana_2.jpg"} {
 		_ = os.Remove(filepath.Join(h.baseDir, name))
 	}
 	h.setBgEnabled(false)
@@ -2874,7 +2926,7 @@ func sanitizeAvatarKey(username string) string {
 
 func (h *Hub) findAvatarFile(username string) string {
 	for _, key := range []string{sanitizeAvatarKey(username), legacyAvatarKey(username)} {
-		for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp"} {
+		for _, ext := range safeImageExts {
 			p := filepath.Join(h.avatarsDir, key+ext)
 			if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 0 {
 				return p
@@ -2896,14 +2948,8 @@ func (h *Hub) handleGetAvatar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ext := strings.ToLower(filepath.Ext(p))
-	switch ext {
-	case ".png":
-		w.Header().Set("Content-Type", "image/png")
-	case ".webp":
-		w.Header().Set("Content-Type", "image/webp")
-	default:
-		w.Header().Set("Content-Type", "image/jpeg")
-	}
+	w.Header().Set("Content-Type", imageContentType(ext))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeFile(w, r, p)
 }
@@ -2914,9 +2960,10 @@ func (h *Hub) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if err := r.ParseMultipartForm(4 << 20); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAvatarBytes+(1<<20))
+	if err := r.ParseMultipartForm(maxAvatarBytes); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Poza este prea mare (maxim 3 MB)."})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Poza este prea mare (maxim 10 MB)."})
 		return
 	}
 	rawSender := strings.TrimSpace(r.FormValue("sender"))
@@ -2942,13 +2989,21 @@ func (h *Hub) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
+	if header.Size > maxAvatarBytes {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Poza de profil trebuie să aibă maxim 10 MB."})
+		return
+	}
+
 	ext := strings.ToLower(filepath.Ext(header.Filename))
-	if ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp" {
-		ext = ".jpg"
+	if !isSafeImageExt(ext) {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Format neacceptat. Folosește JPG, JPEG, JFIF, PNG, WebP, GIF, AVIF, BMP sau ICO."})
+		return
 	}
 	key := sanitizeAvatarKey(sender)
 	legKey := legacyAvatarKey(sender)
-	for _, oldExt := range []string{".jpg", ".jpeg", ".png", ".webp"} {
+	for _, oldExt := range safeImageExts {
 		_ = os.Remove(filepath.Join(h.avatarsDir, key+oldExt))
 		_ = os.Remove(filepath.Join(h.avatarsDir, legKey+oldExt))
 	}
@@ -2960,8 +3015,18 @@ func (h *Hub) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer out.Close()
-	if _, err := io.Copy(out, io.LimitReader(file, 3<<20)); err != nil {
+	n, err := io.Copy(out, io.LimitReader(file, maxAvatarBytes+1))
+	if err != nil {
+		_ = out.Close()
+		_ = os.Remove(outPath)
 		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if n > maxAvatarBytes {
+		_ = out.Close()
+		_ = os.Remove(outPath)
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "Poza de profil depășește limita de 10 MB."})
 		return
 	}
 
@@ -7716,7 +7781,7 @@ body.mobile-mode .form button{min-height:42px;padding:0 15px;font-size:.88rem}
         <div class="cat-group cat-user" title="Cont & Interfață">
           <button id="bUsers" class="btn-b" type="button">👥 Online</button>
           <button id="bStaff" class="btn-v hidden" type="button">⚙️ Staff</button>
-          <input id="avatarFileInput" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" />
+          <input id="avatarFileInput" type="file" accept=".jpg,.jpeg,.jfif,.png,.webp,.gif,.avif,.bmp,.ico,image/jpeg,image/png,image/webp,image/gif,image/avif,image/bmp,image/x-icon" class="hidden" />
           <button id="openAvatarBtn" class="btn-g btn-xs desk-menu-btn" type="button" title="Schimbă poza de profil">🖼️ Avatar</button>
           <button id="mobMenuBtn" class="btn-p mob-only" type="button">☰ Meniu</button>
           <button id="toggleMobModeBtn" class="btn-g btn-xs" type="button" title="Comută între Mod Mobil și Desktop">📱 Mobil</button>
@@ -7994,7 +8059,7 @@ body.mobile-mode .form button{min-height:42px;padding:0 15px;font-size:.88rem}
 
           <h4>🖼️ Fundal Chat</h4>
           <div class="row">
-            <input id="bgFileInput" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" />
+            <input id="bgFileInput" type="file" accept=".jpg,.jpeg,.jfif,.png,.webp,.gif,.avif,.bmp,.ico,image/jpeg,image/png,image/webp,image/gif,image/avif,image/bmp,image/x-icon" class="hidden" />
             <button id="bgAddBtn" class="btn-ok btn-xs" style="flex:1" type="button">➕ Poză</button>
             <button id="bgRemoveBtn" class="btn-d btn-xs" style="flex:1" type="button">🗑️ Scoate</button>
           </div>
@@ -10805,11 +10870,15 @@ document.getElementById('bgAddBtn').onclick = () => bgFileInput.click();
 bgFileInput.onchange = async () => {
   const f = bgFileInput.files && bgFileInput.files[0];
   if(!f) return;
+  if(f.size > 20 * 1024 * 1024){ showAlert('Poza de fundal trebuie să aibă maxim 20 MB.'); bgFileInput.value = ''; return; }
   const fd = new FormData();
   fd.append('image', f);
-  const resp = await fetch('/api/bg/upload', {method:'POST', headers:{'X-Admin-Secret': lastSecretUsed}, body:fd});
-  const res = await resp.json();
-  if(res.ok){ applyBackground(true, true); showAlert('Fundal actualizat.'); }
+  try{
+    const resp = await fetch('/api/bg/upload', {method:'POST', headers:{'X-Admin-Secret': lastSecretUsed}, body:fd});
+    const res = await resp.json();
+    if(res.ok){ applyBackground(true, true); showAlert('Fundal actualizat.'); }
+    else { showAlert(res.error || 'Eroare la încărcarea fundalului.'); }
+  } catch(_){ showAlert('Eroare de rețea la încărcarea fundalului.'); }
   bgFileInput.value = '';
 };
 document.getElementById('bgRemoveBtn').onclick = async () => {
@@ -10825,7 +10894,7 @@ document.getElementById('mBtnAvatar').onclick = () => { mobMenuPop.classList.add
 avatarFileInput.onchange = async () => {
   const f = avatarFileInput.files && avatarFileInput.files[0];
   if(!f || !me) return;
-  if(f.size > 3 * 1024 * 1024){ showAlert('Poza de profil trebuie să aibă maxim 3 MB.'); avatarFileInput.value = ''; return; }
+  if(f.size > 10 * 1024 * 1024){ showAlert('Poza de profil trebuie să aibă maxim 10 MB.'); avatarFileInput.value = ''; return; }
   const fd = new FormData();
   fd.append('avatar', f);
   fd.append('sender', me.username);
