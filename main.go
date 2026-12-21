@@ -8183,6 +8183,7 @@ body.mobile-mode .form button{min-height:42px;padding:0 15px;font-size:.88rem}
 .react-btn.has{background:rgba(255,42,95,0.22);border-color:rgba(255,42,95,0.65)}
 .rec-active{background:#ff2a5f!important;color:#fff!important;animation:pulseBad .7s infinite alternate}
 </style>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
 </head>
 <body>
 <div id="bgWrap" style="position:fixed;inset:0;z-index:0;pointer-events:none;transition:opacity .25s ease">
@@ -8226,6 +8227,7 @@ body.mobile-mode .form button{min-height:42px;padding:0 15px;font-size:.88rem}
       </div>
       <div class="top-r">
         <span id="onCnt" class="badge r-listener" style="font-size:.72rem">0 online</span>
+        <button id="openChatVideoBtn" class="btn-d btn-xs" type="button" style="background:linear-gradient(135deg,#dc2626,#9333ea);border:1px solid rgba(248,113,113,0.85)">🎬 Video <span id="chatVideoBadge" style="background:rgba(0,0,0,0.45);padding:1px 5px;border-radius:999px;font-size:.65rem;margin-left:3px">OFF</span></button>
 
         <div class="cat-group cat-radio desk-cat" title="Radio & Muzică">
           <button id="openLeaderboardBtn" class="btn-w desk-menu-btn" type="button">🏆 Clasamente</button>
@@ -8298,7 +8300,7 @@ body.mobile-mode .form button{min-height:42px;padding:0 15px;font-size:.88rem}
       <button id="mBtnTraffic" class="btn-ok hidden" type="button">📈 Statistici Trafic & Ore</button>
 
       <div class="mob-cat-lbl" style="color:#ffd43b">⚙️ Cont & Linkuri</div>
-      <a href="http://haimanaradio.go.ro/" target="_blank" rel="noopener" class="btn-g" style="text-decoration:none;padding:9px 13px;border-radius:999px;font-size:.84rem;font-weight:700">🌐 Sait Haimana Radio</a>
+      <a href="https://haimanaradio.go.ro/" target="_blank" rel="noopener" class="btn-g" style="text-decoration:none;padding:9px 13px;border-radius:999px;font-size:.84rem;font-weight:700">🌐 Sait Haimana Radio</a>
       <button id="mBtnAvatar" class="btn-g" type="button">🖼️ Poză Profil (Avatar)</button>
       <button id="mBtnLogout" class="btn-d" type="button">🚪 Ieși din chat</button>
     </div>
@@ -8311,12 +8313,13 @@ body.mobile-mode .form button{min-height:42px;padding:0 15px;font-size:.88rem}
         <button id="openTopSongsBtn" class="btn-w btn-xs" type="button">🔥 Top Piese</button>
         <span id="djOnAirBadge" class="badge r-founder hidden">🎙️ DJ On Air: <span id="djOnAirName"></span></span>
         <audio id="roomAudioPlayer" controls preload="none" style="height:28px;max-width:240px"></audio>
+        <select id="chatChannelSel" style="width:auto;padding:3px 7px;font-size:.72rem;border-radius:999px;color:#67e8f9" title="Selectează canalul radio"><option value="/live" selected>📻 /live</option><option value="/live2">📻 /live2</option><option value="/live3">📻 /live3</option></select>
         <button id="switchStreamBtn" class="btn-g btn-xs" type="button">🔄 Schimbă sursă</button>
         <span id="streamSourceLbl" class="hint" style="margin:0"></span>
       </div>
       <div class="stream-links" id="siteLinksBar">
-        <a id="primarySiteLink" href="http://haimanaradio.go.ro/" target="_blank" rel="noopener">🌐 Sait Haimana Radio</a>
-        <a href="http://haimanaradio.home.ro/" target="_blank" rel="noopener">🌐 Backup home.ro</a>
+        <a id="primarySiteLink" href="https://haimanaradio.go.ro/" target="_blank" rel="noopener">🌐 Sait Haimana Radio</a>
+        <a href="https://haimanaradio.home.ro/" target="_blank" rel="noopener">🌐 Backup home.ro</a>
       </div>
     </div>
 
@@ -9364,12 +9367,24 @@ let autoTrackSec = 1;
 let symDeleteMode = false;
 let reconnectTimer = null;
 
-const STREAM_CANDIDATES = [
-  {url: 'http://haimanaradio.go.ro:8000/live', label: 'Server Radio go.ro:8000/live'},
-  {url: 'http://haimanaradio.home.ro:8000/live', label: 'Server Radio home.ro:8000/live'},
-  {url: 'http://haimanaradio.go.ro/', label: 'Sait go.ro'},
-  {url: 'http://haimanaradio.home.ro/', label: 'Sait home.ro'}
-];
+let chatRadioChannel = '/live';
+function getStreamCandidates(){
+  const ch = chatRadioChannel || '/live';
+  const isHttps = location.protocol === 'https:';
+  if(isHttps){
+    return [
+      {url: location.origin + ch, label: 'HTTPS ' + ch},
+      {url: 'https://haimanaradio.go.ro' + ch, label: 'HTTPS go.ro' + ch},
+      {url: 'https://haimanaradio.home.ro' + ch, label: 'HTTPS home.ro' + ch}
+    ];
+  }
+  return [
+    {url: 'https://haimanaradio.go.ro' + ch, label: 'HTTPS go.ro' + ch},
+    {url: 'http://haimanaradio.go.ro:8000' + ch, label: 'Server Radio go.ro:8000' + ch},
+    {url: 'http://haimanaradio.home.ro:8000' + ch, label: 'Server Radio home.ro:8000' + ch},
+    {url: 'http://127.0.0.1:8000' + ch, label: 'Local :8000' + ch}
+  ];
+}
 let streamIdx = 0;
 
 function initSiteLinkFailover(){
@@ -9377,7 +9392,7 @@ function initSiteLinkFailover(){
   if(!primary) return;
   let useHome = false;
   const check = async () => {
-    const candidate = useHome ? 'http://haimanaradio.home.ro/' : 'http://haimanaradio.go.ro/';
+    const candidate = useHome ? 'https://haimanaradio.home.ro/' : 'https://haimanaradio.go.ro/';
     try{
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 2200);
@@ -9387,7 +9402,7 @@ function initSiteLinkFailover(){
       primary.textContent = '🌐 Sait (' + (useHome ? 'home.ro' : 'go.ro') + ')';
     } catch(_){
       useHome = !useHome;
-      const fallback = useHome ? 'http://haimanaradio.home.ro/' : 'http://haimanaradio.go.ro/';
+      const fallback = useHome ? 'https://haimanaradio.home.ro/' : 'https://haimanaradio.go.ro/';
       primary.href = fallback;
       primary.textContent = '🌐 Sait (' + (useHome ? 'home.ro' : 'go.ro') + ')';
     }
@@ -9401,13 +9416,14 @@ const audioEl = document.getElementById('roomAudioPlayer');
 const streamSourceLbl = document.getElementById('streamSourceLbl');
 
 function loadStreamCandidate(idx, autoPlay){
-  streamIdx = idx % STREAM_CANDIDATES.length;
-  const cand = STREAM_CANDIDATES[streamIdx];
+  const list = getStreamCandidates();
+  streamIdx = idx % list.length;
+  const cand = list[streamIdx];
   streamSourceLbl.textContent = '[' + cand.label + ']';
   audioEl.src = cand.url;
   if(autoPlay){
     audioEl.play().catch(() => {
-      const nextIdx = (streamIdx + 1) % STREAM_CANDIDATES.length;
+      const nextIdx = (streamIdx + 1) % list.length;
       if(nextIdx !== idx){
         setTimeout(() => loadStreamCandidate(nextIdx, true), 400);
       }
@@ -9415,12 +9431,21 @@ function loadStreamCandidate(idx, autoPlay){
   }
 }
 audioEl.addEventListener('error', () => {
-  const nextIdx = (streamIdx + 1) % STREAM_CANDIDATES.length;
+  const list = getStreamCandidates();
+  const nextIdx = (streamIdx + 1) % list.length;
   loadStreamCandidate(nextIdx, false);
 });
 document.getElementById('switchStreamBtn').onclick = () => {
-  loadStreamCandidate((streamIdx + 1) % STREAM_CANDIDATES.length, true);
+  const list = getStreamCandidates();
+  loadStreamCandidate((streamIdx + 1) % list.length, true);
 };
+const chatChSel = document.getElementById('chatChannelSel');
+if(chatChSel){
+  chatChSel.onchange = () => {
+    chatRadioChannel = chatChSel.value || '/live';
+    loadStreamCandidate(0, !audioEl.paused);
+  };
+}
 loadStreamCandidate(0, false);
 
 const bgLayer = document.getElementById('bgLayer');
@@ -9810,8 +9835,8 @@ document.getElementById('logoutBtn').onclick = () => {
 
 function renderCustomLinks(){
   const bar = document.getElementById('siteLinksBar');
-  bar.innerHTML = '<a id="primarySiteLink" href="http://haimanaradio.go.ro/" target="_blank" rel="noopener">🌐 Sait Haimana Radio</a>'
-    + '<a href="http://haimanaradio.home.ro/" target="_blank" rel="noopener">🌐 Backup home.ro</a>';
+  bar.innerHTML = '<a id="primarySiteLink" href="https://haimanaradio.go.ro/" target="_blank" rel="noopener">🌐 Sait Haimana Radio</a>'
+    + '<a href="https://haimanaradio.home.ro/" target="_blank" rel="noopener">🌐 Backup home.ro</a>';
   (customLinks || []).forEach(l => {
     const wrap = document.createElement('span');
     wrap.style.display = 'inline-flex';
@@ -12194,6 +12219,219 @@ function handleWSMessage(ev){
   }
 }
 </script>
+
+<!-- ======================== VIDEO LIVE FLOATING WIDGET (CAPITOLUL 5) ======================== -->
+<style>
+#cvf-box{
+  position:fixed;right:14px;bottom:74px;width:400px;min-width:260px;max-width:95vw;
+  height:320px;min-height:210px;max-height:88vh;z-index:46;
+  background:#0b1120;border:1.5px solid rgba(0,200,255,0.6);border-radius:16px;
+  box-shadow:0 18px 50px rgba(0,0,0,0.82);display:none;flex-direction:column;overflow:hidden;resize:both
+}
+#cvf-box.open{display:flex}
+#cvf-head{
+  display:flex;align-items:center;justify-content:space-between;gap:6px;padding:7px 11px;
+  background:linear-gradient(90deg,#0f172a,#1e1b4b);border-bottom:1px solid rgba(148,163,184,0.25);
+  cursor:move;user-select:none;touch-action:none
+}
+#cvf-dot{width:8px;height:8px;border-radius:50%;background:#64748b;display:inline-block}
+#cvf-dot.live{background:#ff2a5f;box-shadow:0 0 8px #ff2a5f}
+#cvf-wrap{flex:1 1 auto;min-height:0;background:#000;position:relative;display:flex;align-items:center;justify-content:center}
+#cvf-video{width:100%;height:100%;object-fit:contain;background:#000}
+#cvf-off{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;background:rgba(2,6,23,0.86);color:#94a3b8;font-size:.78rem;text-align:center;padding:12px}
+#cvf-off.hidden{display:none}
+#cvf-ctrl{padding:7px 9px;background:#0f172a;border-top:1px solid rgba(148,163,184,0.2);display:flex;flex-direction:column;gap:5px}
+.cvf-row{display:flex;flex-wrap:wrap;align-items:center;gap:5px}
+.cvf-btn{padding:4px 8px;border-radius:999px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:.7rem;font-weight:700;cursor:pointer}
+.cvf-btn.active{background:linear-gradient(135deg,#0891b2,#2563eb);border-color:#22d3ee;color:#fff}
+@media (max-width:600px){
+  #cvf-box{left:8px;right:8px;bottom:76px;width:auto;height:290px}
+}
+</style>
+
+<div id="cvf-box" role="dialog" aria-label="Video Live Haimana Radio">
+  <div id="cvf-head">
+    <div style="display:flex;align-items:center;gap:6px;font-size:.78rem;font-weight:800">
+      <span id="cvf-dot"></span><span>🎬 VIDEO LIVE</span>
+      <span id="cvf-st" style="font-size:.66rem;color:#94a3b8">...</span>
+    </div>
+    <div style="display:flex;gap:4px">
+      <button type="button" class="cvf-btn" id="cvf-fs" title="Full Screen">⛶</button>
+      <button type="button" class="cvf-btn" id="cvf-close" title="Închide">✕</button>
+    </div>
+  </div>
+  <div id="cvf-wrap">
+    <video id="cvf-video" playsinline autoplay muted></video>
+    <div id="cvf-off">
+      <div style="font-size:1.3rem">📡</div>
+      <div id="cvf-off-txt">Nicio cameră activă momentan.</div>
+      <button type="button" class="cvf-btn" id="cvf-retry">🔄 Reîncearcă</button>
+    </div>
+  </div>
+  <div id="cvf-ctrl">
+    <div class="cvf-row">
+      <select id="cvf-slot" style="flex:1;min-width:100px;padding:3px 7px;font-size:.72rem;border-radius:999px"></select>
+      <button type="button" class="cvf-btn" id="cvf-mute" title="Mut / Sunet video">🔇</button>
+      <input type="range" id="cvf-vol" min="0" max="100" value="85" style="width:68px;padding:0;accent-color:#22d3ee" title="Volum video" />
+    </div>
+    <div class="cvf-row">
+      <button type="button" class="cvf-btn" id="cvf-m-radio">🎵 Doar Radio</button>
+      <button type="button" class="cvf-btn" id="cvf-m-cap">🎬 Video + Sunet</button>
+      <button type="button" class="cvf-btn active" id="cvf-m-mix">🎬+🎵 Video + Radio</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function(){
+  const box = document.getElementById('cvf-box');
+  const head = document.getElementById('cvf-head');
+  const openBtn = document.getElementById('openChatVideoBtn');
+  const closeBtn = document.getElementById('cvf-close');
+  const fsBtn = document.getElementById('cvf-fs');
+  const retryBtn = document.getElementById('cvf-retry');
+  const slotSel = document.getElementById('cvf-slot');
+  const vid = document.getElementById('cvf-video');
+  const offBox = document.getElementById('cvf-off');
+  const offTxt = document.getElementById('cvf-off-txt');
+  const dot = document.getElementById('cvf-dot');
+  const stTxt = document.getElementById('cvf-st');
+  const badge = document.getElementById('chatVideoBadge');
+  const muteBtn = document.getElementById('cvf-mute');
+  const volSl = document.getElementById('cvf-vol');
+  const bRad = document.getElementById('cvf-m-radio');
+  const bCap = document.getElementById('cvf-m-cap');
+  const bMix = document.getElementById('cvf-m-mix');
+  if(!box || !openBtn || !vid) return;
+
+  const VBASE = (location.protocol === 'https:') ? (location.origin + '/video') : 'https://haimanaradio.go.ro/video';
+  let hls = null, isOpen = false, slots = [], curSlot = 'cam1', mode = 'mix';
+
+  function updMute(){ muteBtn.textContent = (vid.muted || vid.volume === 0) ? '🔇' : '🔊'; }
+
+  function stopV(){
+    if(hls){ try{ hls.destroy(); }catch(_){} hls = null; }
+    vid.pause(); vid.removeAttribute('src'); vid.load();
+  }
+
+  function playV(id){
+    if(!id) return;
+    curSlot = id;
+    const s = slots.find(x => x.id === id);
+    if(!s || !s.live){
+      stopV();
+      offTxt.textContent = s ? ('Sursa "' + (s.label || s.id) + '" este oprită.') : 'Nicio cameră activă.';
+      offBox.classList.remove('hidden');
+      return;
+    }
+    offBox.classList.add('hidden');
+    const url = VBASE + '/hls/' + encodeURIComponent(id) + '/stream.m3u8?t=' + Date.now();
+    stopV();
+    if(window.Hls && Hls.isSupported()){
+      hls = new Hls({liveSyncDurationCount: 2, lowLatencyMode: false});
+      hls.loadSource(url);
+      hls.attachMedia(vid);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => vid.play().catch(() => {}));
+      hls.on(Hls.Events.ERROR, (_e, d) => {
+        if(d && d.fatal){ offTxt.textContent = 'Stream offline sau se încarcă...'; offBox.classList.remove('hidden'); }
+      });
+    } else if(vid.canPlayType('application/vnd.apple.mpegurl')){
+      vid.src = url; vid.play().catch(() => {});
+    }
+  }
+
+  function setMode(m){
+    mode = m;
+    bRad.classList.toggle('active', m === 'radio');
+    bCap.classList.toggle('active', m === 'cap');
+    bMix.classList.toggle('active', m === 'mix');
+    if(m === 'radio'){
+      vid.muted = true; stopV(); box.classList.remove('open'); isOpen = false;
+      if(audioEl){ audioEl.muted = false; if(audioEl.paused) loadStreamCandidate(streamIdx, true); }
+    } else if(m === 'cap'){
+      vid.muted = false; vid.volume = (Number(volSl.value) || 85) / 100;
+      if(audioEl) audioEl.muted = true;
+      if(isOpen) playV(curSlot);
+    } else {
+      vid.muted = true;
+      if(audioEl){ audioEl.muted = false; if(audioEl.paused) loadStreamCandidate(streamIdx, true); }
+      if(isOpen) playV(curSlot);
+    }
+    updMute();
+  }
+
+  async function pollV(){
+    try{
+      const r = await fetch(VBASE + '/api/status?t=' + Date.now(), {cache: 'no-store'});
+      if(!r.ok) throw new Error();
+      const d = await r.json();
+      slots = Array.isArray(d.slots) ? d.slots : [];
+      const lc = d.liveCount || slots.filter(s => s.live).length;
+      dot.classList.toggle('live', lc > 0);
+      stTxt.textContent = lc > 0 ? (lc + ' LIVE') : 'OFF';
+      if(badge){ badge.textContent = lc > 0 ? (lc + ' LIVE') : 'OFF'; badge.style.background = lc > 0 ? '#ef4444' : 'rgba(0,0,0,0.45)'; }
+      const pv = slotSel.value || curSlot;
+      slotSel.innerHTML = '';
+      slots.forEach(s => {
+        const o = document.createElement('option');
+        o.value = s.id; o.textContent = (s.live ? '🔴 ' : '⚫ ') + (s.label || s.id);
+        slotSel.appendChild(o);
+      });
+      if(slots.some(s => s.id === pv)) slotSel.value = pv;
+      else { const fl = slots.find(s => s.live) || slots[0]; if(fl){ slotSel.value = fl.id; curSlot = fl.id; } }
+      if(isOpen && mode !== 'radio'){
+        const cur = slots.find(s => s.id === curSlot);
+        if(cur && cur.live && !hls && !vid.src) playV(curSlot);
+      }
+    }catch(_){
+      dot.classList.remove('live'); stTxt.textContent = 'OFF';
+      if(badge) badge.textContent = 'OFF';
+    }
+  }
+
+  openBtn.onclick = () => {
+    isOpen = !isOpen;
+    box.classList.toggle('open', isOpen);
+    if(isOpen){
+      if(mode === 'radio') setMode('mix');
+      pollV().then(() => playV(slotSel.value || curSlot));
+    } else stopV();
+  };
+  closeBtn.onclick = () => { isOpen = false; box.classList.remove('open'); stopV(); };
+  retryBtn.onclick = () => pollV().then(() => playV(slotSel.value || curSlot));
+  slotSel.onchange = () => { curSlot = slotSel.value; if(isOpen && mode !== 'radio') playV(curSlot); };
+  fsBtn.onclick = () => {
+    const w = document.getElementById('cvf-wrap');
+    if(!document.fullscreenElement) w.requestFullscreen().catch(() => {});
+    else document.exitFullscreen().catch(() => {});
+  };
+  muteBtn.onclick = () => { vid.muted = !vid.muted; updMute(); };
+  volSl.oninput = () => { vid.volume = (Number(volSl.value) || 0) / 100; if(vid.volume > 0 && vid.muted) vid.muted = false; updMute(); };
+  bRad.onclick = () => setMode('radio');
+  bCap.onclick = () => setMode('cap');
+  bMix.onclick = () => setMode('mix');
+
+  let drag = false, sx = 0, sy = 0, sl = 0, st = 0;
+  head.addEventListener('pointerdown', (e) => {
+    if(e.target.closest('button')) return;
+    drag = true;
+    const rc = box.getBoundingClientRect();
+    sx = e.clientX; sy = e.clientY; sl = rc.left; st = rc.top;
+    box.style.right = 'auto'; box.style.bottom = 'auto';
+    box.style.left = sl + 'px'; box.style.top = st + 'px';
+    head.setPointerCapture(e.pointerId);
+  });
+  head.addEventListener('pointermove', (e) => {
+    if(!drag) return;
+    box.style.left = Math.max(0, Math.min(window.innerWidth - 120, sl + (e.clientX - sx))) + 'px';
+    box.style.top = Math.max(0, Math.min(window.innerHeight - 60, st + (e.clientY - sy))) + 'px';
+  });
+  ['pointerup','pointercancel'].forEach(ev => head.addEventListener(ev, () => { drag = false; }));
+
+  updMute(); pollV(); setInterval(pollV, 5000);
+})();
+</script>
+
 </body>
 </html>`))
 
